@@ -52,6 +52,17 @@ class HostLineParserTest {
     }
 
     @Test
+    fun parsesPlainDomainLineWithInlineComment() {
+        // 纯域名行（非 hosts 格式）带行内注释时，首 token 即域名。
+        assertEquals("ads.example.com", parseHostLine("ads.example.com # ad network"))
+    }
+
+    @Test
+    fun plainDomainLineWithInlineCommentIsLowercasedAndDotTrimmed() {
+        assertEquals("ads.example.com", parseHostLine("ADS.Example.COM. # note"))
+    }
+
+    @Test
     fun rejectsCommentLine() {
         assertNull(parseHostLine("# 0.0.0.0 ads.example.com"))
     }

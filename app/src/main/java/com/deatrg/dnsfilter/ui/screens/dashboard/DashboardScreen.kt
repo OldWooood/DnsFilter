@@ -1,6 +1,9 @@
 package com.deatrg.dnsfilter.ui.screens.dashboard
 
+import android.Manifest
 import android.app.Activity
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -9,6 +12,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -38,11 +43,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.deatrg.dnsfilter.R
@@ -73,28 +80,52 @@ fun DashboardScreen(
         if (result.resultCode == Activity.RESULT_OK) viewModel.toggleVpn(true)
     }
 
+    // 错误文案在组合期用 stringResource 预解析（配置变化时自动重组），
+    // LaunchedEffect 内只消费已解析字符串，避免 LocalContext.getString 的过期值问题。
+    val noDnsServersMessage = stringResource(R.string.dashboard_snackbar_no_dns_servers)
+    val noBlocklistMessage = stringResource(R.string.dashboard_snackbar_no_blocklist)
+    val startFailedMessage = stringResource(R.string.dashboard_snackbar_vpn_start_failed)
+    val stopFailedMessage = stringResource(R.string.dashboard_snackbar_vpn_stop_failed)
+
     LaunchedEffect(Unit) {
         viewModel.vpnErrors.collect { error ->
-            val messageRes = when (error) {
-                VpnError.NoDnsServers -> R.string.dashboard_snackbar_no_dns_servers
-                VpnError.NoBlocklistData -> R.string.dashboard_snackbar_no_blocklist
-                VpnError.StartFailed -> R.string.dashboard_snackbar_vpn_start_failed
+            val message = when (error) {
+                VpnError.NoDnsServers -> noDnsServersMessage
+                VpnError.NoBlocklistData -> noBlocklistMessage
+                VpnError.StartFailed -> startFailedMessage
+                VpnError.StopFailed -> stopFailedMessage
             }
-            snackbarHostState.showSnackbar(context.getString(messageRes))
+            snackbarHostState.showSnackbar(message)
         }
     }
+
+    // 启动流程：先确保通知权限（API 33+ 前台服务通知需要），拒绝也不阻断启动
+    //（仅是没有通知栏的停止入口）；无论结果如何，随后继续原有的 VPN 权限流程。
+    val startVpnFlow: () -> Unit = {
+        val permissionIntent = viewModel.requestVpnPermission()
+        if (permissionIntent == null) viewModel.toggleVpn(true) else vpnPermissionLauncher.launch(permissionIntent)
+    }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { startVpnFlow() }
 
     val toggleVpn: (Boolean) -> Unit = { enabled ->
-        if (enabled) {
-            val permissionIntent = viewModel.requestVpnPermission()
-            if (permissionIntent == null) viewModel.toggleVpn(true) else vpnPermissionLauncher.launch(permissionIntent)
-        } else {
+        if (!enabled) {
             viewModel.toggleVpn(false)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            startVpnFlow()
         }
     }
 
-    val dateLabel = remember {
-        SimpleDateFormat("EEEE · MMM d", Locale.getDefault()).format(Date())
+    // 经 LocalConfiguration 读取 locale（可观察），语言变化时自动重组重算。
+    val locale = LocalConfiguration.current.locales[0]
+    val dateLabel = remember(locale) {
+        SimpleDateFormat("EEEE · MMM d", locale).format(Date())
     }
 
     Scaffold(
@@ -105,6 +136,7 @@ fun DashboardScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .verticalScroll(rememberScrollState())
                 .padding(innerPadding)
                 .padding(start = 20.dp, top = 16.dp, end = 20.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -188,7 +220,10 @@ private fun ProtectionPanel(
                     )
                 }
                 Text(
-                    text = stringResource(R.string.dashboard_rules_loaded, formatLargeNumber(filterCount.toLong())),
+                    text = stringResource(
+                        R.string.dashboard_rules_loaded,
+                        formatLargeNumber(filterCount.toLong(), LocalConfiguration.current.locales[0])
+                    ),
                     style = MaterialTheme.typography.labelLarge,
                     fontFamily = FontFamily.Monospace,
                     color = contentColor.copy(alpha = 0.72f)
@@ -255,6 +290,7 @@ private fun ProtectionPanel(
 
 @Composable
 private fun ActivityPanel(statistics: DnsStatistics?) {
+    val locale = LocalConfiguration.current.locales[0]
     val total = statistics?.totalQueries ?: 0
     val blocked = statistics?.blockedQueries ?: 0
     val average = statistics?.averageResponseTime ?: 0
@@ -274,7 +310,7 @@ private fun ActivityPanel(statistics: DnsStatistics?) {
             )
             Spacer(Modifier.height(3.dp))
             AnimatedContent(
-                targetState = formatLargeNumber(total),
+                targetState = formatLargeNumber(total, locale),
                 transitionSpec = { fadeIn() togetherWith fadeOut() },
                 label = "total_queries"
             ) { value ->
@@ -295,11 +331,11 @@ private fun ActivityPanel(statistics: DnsStatistics?) {
             )
             Spacer(Modifier.height(12.dp))
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            MetricRow(stringResource(R.string.stat_blocked), formatLargeNumber(blocked))
+            MetricRow(stringResource(R.string.stat_blocked), formatLargeNumber(blocked, locale))
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             MetricRow(
                 stringResource(R.string.stat_block_rate),
-                String.format(Locale.getDefault(), "%.1f%%", blockRate * 100f)
+                String.format(locale, "%.1f%%", blockRate * 100f)
             )
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             MetricRow(stringResource(R.string.stat_avg_response), "${average}ms")
@@ -326,8 +362,8 @@ private fun MetricRow(label: String, value: String) {
     }
 }
 
-private fun formatLargeNumber(number: Long): String = when {
-    number >= 1_000_000 -> String.format(Locale.getDefault(), "%.1fM", number / 1_000_000.0)
-    number >= 1_000 -> String.format(Locale.getDefault(), "%.1fK", number / 1_000.0)
+private fun formatLargeNumber(number: Long, locale: Locale): String = when {
+    number >= 1_000_000 -> String.format(locale, "%.1fM", number / 1_000_000.0)
+    number >= 1_000 -> String.format(locale, "%.1fK", number / 1_000.0)
     else -> number.toString()
 }

@@ -5,10 +5,10 @@
 DnsFilter is an Android application that acts as a local DNS filtering proxy. It intercepts device DNS queries via an Android `VpnService`, blocks ads and tracking domains against customizable blocklists, and forwards allowed queries concurrently to multiple plain UDP DNS servers.
 
 - **Package**: `com.deatrg.dnsfilter`
-- **Language**: Kotlin 2.2.21
+- **Language**: Kotlin 2.5.0
 - **UI Framework**: Jetpack Compose with Material 3
-- **Build System**: Gradle 9.4.1 with Kotlin DSL
-- **minSdk**: 29, **targetSdk/compileSdk**: 35
+- **Build System**: Gradle 9.9.3 with Kotlin DSL
+- **minSdk**: 29, **targetSdk**: 37 (**compileSdk**: 37.1 via `compileSdkMinor = 1`)
 - **Java/Kotlin toolchain**: 17
 
 ## Technology Stack
@@ -29,7 +29,8 @@ DnsFilter is an Android application that acts as a local DNS filtering proxy. It
 ```
 app/src/main/java/com/deatrg/dnsfilter/
 ├── DnsFilterApplication.kt       # Application class, initializes ServiceLocator and default data
-├── ServiceLocator.kt             # Manual DI container
+├── ServiceLocator.kt             # Manual DI container (init is idempotent)
+├── AppLog.kt                     # Debug-only logging wrapper (no direct android.util.Log elsewhere)
 ├── data/
 │   ├── local/
 │   │   ├── PreferencesManager.kt       # DataStore wrapper for settings, DNS servers, filter lists, stats
@@ -38,6 +39,7 @@ app/src/main/java/com/deatrg/dnsfilter/
 │   ├── remote/
 │   │   ├── DnsQueryExecutor.kt         # L2 cache, UDP racing + TCP fallback, TTL rewriting
 │   │   ├── DnsResponseCache.kt         # 8,192-entry LRU: positive + negative + SERVFAIL + serve-stale + prefetch
+│   │   ├── DnsProtocol.kt              # DNS wire format: parsing, TTL clamp/age/stamp, negative TTL, CNAME scan
 │   │   └── DomainFilter.kt             # Loads blocklists, checks domains, supports AdAway format
 │   ├── repository/
 │   │   ├── DnsServerRepositoryImpl.kt
@@ -89,7 +91,7 @@ app/src/main/java/com/deatrg/dnsfilter/
 ./gradlew clean
 ```
 
-APKs are output to `app/build/outputs/apk/`. The build produces split APKs by ABI (`armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`) plus a universal APK.
+APKs are output to `app/build/outputs/apk/`. The app has no native code, so the build emits a single universal APK (no ABI splits).
 
 ## Key Architecture Details
 
@@ -158,7 +160,7 @@ APKs are output to `app/build/outputs/apk/`. The build produces split APKs by AB
 
 ## Testing
 
-Current unit tests cover DNS TTL/NXDOMAIN wire-format behavior and blocklist alarm scheduling. If adding tests:
+Current unit tests cover DNS TTL/NXDOMAIN wire-format behavior and blocklist alarm scheduling, plus blocklist binary-cache decoding, hosts-line parsing, the response cache (incl. serve-stale/prefetch/SERVFAIL markers), packet rewriting/checksums, `StatisticsBuffer` publish throttling, `DnsServersViewModel`/`FilterListsViewModel` delegation (fake repositories), and `DnsQueryExecutor` basics that do not touch the network (cache keys, empty-server failure, shutdown safety). `connectedAndroidTest` exists as a task but there are currently no instrumented tests. If adding tests:
 - Unit tests go under `app/src/test/`
 - Instrumented tests go under `app/src/androidTest/`
 - The project uses JUnit 4, Espresso, and Compose UI Test JUnit4.

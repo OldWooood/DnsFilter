@@ -32,20 +32,27 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -70,12 +77,22 @@ fun FilterListsScreen(
     val filterCount by viewModel.filterCount.collectAsStateWithLifecycle(initialValue = 0)
     val isLoaded by viewModel.isLoaded.collectAsStateWithLifecycle(initialValue = false)
     val isLoading by viewModel.isLoading.collectAsStateWithLifecycle(initialValue = false)
-    var showAddDialog by remember { mutableStateOf(false) }
-    var filterListToDelete by remember { mutableStateOf<FilterList?>(null) }
+    var showAddDialog by rememberSaveable { mutableStateOf(false) }
+    // 待删项只存 id（rememberSaveable 安全），对话框通过当前列表反查名称。
+    var filterListToDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
+    val filterListToDelete = filterLists.firstOrNull { it.filterList.id == filterListToDeleteId }?.filterList
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(Unit) {
+        viewModel.errors.collect { message ->
+            snackbarHostState.showSnackbar(message)
+        }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0)
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { padding ->
         LazyColumn(
             modifier = Modifier
@@ -153,7 +170,7 @@ fun FilterListsScreen(
                     FilterListRow(
                         item = item,
                         onToggle = { viewModel.toggleFilterList(item.filterList) },
-                        onDelete = { filterListToDelete = item.filterList }
+                        onDelete = { filterListToDeleteId = item.filterList.id }
                     )
                 }
             }
@@ -172,7 +189,7 @@ fun FilterListsScreen(
 
     filterListToDelete?.let { filterList ->
         AlertDialog(
-            onDismissRequest = { filterListToDelete = null },
+            onDismissRequest = { filterListToDeleteId = null },
             shape = RoundedCornerShape(24.dp),
             title = { Text(stringResource(R.string.filter_list_delete_title), style = MaterialTheme.typography.headlineMedium) },
             text = { Text(stringResource(R.string.filter_list_delete_message, filterList.name)) },
@@ -180,14 +197,14 @@ fun FilterListsScreen(
                 TextButton(
                     onClick = {
                         viewModel.deleteFilterList(filterList.id)
-                        filterListToDelete = null
+                        filterListToDeleteId = null
                     }
                 ) {
                     Text(stringResource(R.string.filter_list_delete), color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { filterListToDelete = null }) {
+                TextButton(onClick = { filterListToDeleteId = null }) {
                     Text(stringResource(R.string.action_cancel))
                 }
             }
@@ -202,7 +219,8 @@ private fun FilterListRow(
     onDelete: () -> Unit
 ) {
     val filterList = item.filterList
-    val dateFormat = remember { SimpleDateFormat("yyyy/MM/dd · HH:mm", Locale.getDefault()) }
+    val locale = LocalConfiguration.current.locales[0]
+    val dateFormat = remember(locale) { SimpleDateFormat("yyyy/MM/dd · HH:mm", locale) }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -275,7 +293,15 @@ private fun FilterListRow(
                     )
                 }
             }
-            Switch(checked = filterList.isEnabled, onCheckedChange = { onToggle() })
+            val switchStateDescription =
+                stringResource(if (filterList.isEnabled) R.string.switch_on else R.string.switch_off)
+            Switch(
+                checked = filterList.isEnabled,
+                onCheckedChange = { onToggle() },
+                modifier = Modifier.semantics {
+                    stateDescription = switchStateDescription
+                }
+            )
         }
     }
 }
@@ -285,8 +311,8 @@ private fun AddFilterListDialog(
     onDismiss: () -> Unit,
     onAdd: (name: String, url: String) -> Unit
 ) {
-    var name by remember { mutableStateOf("") }
-    var url by remember { mutableStateOf("") }
+    var name by rememberSaveable { mutableStateOf("") }
+    var url by rememberSaveable { mutableStateOf("") }
     val focusManager = LocalFocusManager.current
 
     AlertDialog(

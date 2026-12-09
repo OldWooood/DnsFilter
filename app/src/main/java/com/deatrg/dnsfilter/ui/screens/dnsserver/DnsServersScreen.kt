@@ -29,20 +29,26 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -60,12 +66,23 @@ fun DnsServersScreen(
     viewModel: DnsServersViewModel = viewModel(factory = DnsServersViewModel.Factory)
 ) {
     val servers by viewModel.dnsServers.collectAsStateWithLifecycle(initialValue = emptyList())
-    var showAddDialog by remember { mutableStateOf(false) }
+    var showAddDialog by rememberSaveable { mutableStateOf(false) }
+    var serverToDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showResetConfirm by rememberSaveable { mutableStateOf(false) }
+    val serverToDelete = servers.firstOrNull { it.id == serverToDeleteId }
     val enabledCount = servers.count { it.isEnabled }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(Unit) {
+        viewModel.errors.collect { message ->
+            snackbarHostState.showSnackbar(message)
+        }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0)
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { padding ->
         LazyColumn(
             modifier = Modifier
@@ -107,7 +124,7 @@ fun DnsServersScreen(
                                 style = MaterialTheme.typography.bodyMedium
                             )
                         }
-                        TextButton(onClick = { viewModel.resetToDefaults() }) {
+                        TextButton(onClick = { showResetConfirm = true }) {
                             Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
                             Spacer(Modifier.width(6.dp))
                             Text(stringResource(R.string.dns_servers_reset_defaults))
@@ -129,7 +146,7 @@ fun DnsServersScreen(
                     DnsServerRow(
                         server = server,
                         onToggle = { viewModel.toggleServer(server) },
-                        onDelete = { viewModel.deleteServer(server.id) }
+                        onDelete = { serverToDeleteId = server.id }
                     )
                 }
             }
@@ -142,6 +159,54 @@ fun DnsServersScreen(
             onAdd = { name, address ->
                 viewModel.addServer(name.trim(), address.trim())
                 showAddDialog = false
+            }
+        )
+    }
+
+    serverToDelete?.let { server ->
+        AlertDialog(
+            onDismissRequest = { serverToDeleteId = null },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text(stringResource(R.string.dns_server_delete), style = MaterialTheme.typography.headlineMedium) },
+            text = { Text(stringResource(R.string.dns_server_delete_message, server.name)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.deleteServer(server.id)
+                        serverToDeleteId = null
+                    }
+                ) {
+                    Text(stringResource(R.string.dns_server_delete), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { serverToDeleteId = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
+    }
+
+    if (showResetConfirm) {
+        AlertDialog(
+            onDismissRequest = { showResetConfirm = false },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text(stringResource(R.string.dns_servers_reset_defaults), style = MaterialTheme.typography.headlineMedium) },
+            text = { Text(stringResource(R.string.dns_servers_reset_message)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.resetToDefaults()
+                        showResetConfirm = false
+                    }
+                ) {
+                    Text(stringResource(R.string.dns_servers_reset_defaults), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetConfirm = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
             }
         )
     }
@@ -199,9 +264,14 @@ private fun DnsServerRow(
                     )
                 }
             }
+            val switchStateDescription =
+                stringResource(if (server.isEnabled) R.string.switch_on else R.string.switch_off)
             Switch(
                 checked = server.isEnabled,
-                onCheckedChange = { onToggle() }
+                onCheckedChange = { onToggle() },
+                modifier = Modifier.semantics {
+                    stateDescription = switchStateDescription
+                }
             )
         }
     }
@@ -212,8 +282,8 @@ private fun AddDnsServerDialog(
     onDismiss: () -> Unit,
     onAdd: (name: String, address: String) -> Unit
 ) {
-    var name by remember { mutableStateOf("") }
-    var address by remember { mutableStateOf("") }
+    var name by rememberSaveable { mutableStateOf("") }
+    var address by rememberSaveable { mutableStateOf("") }
     val focusManager = LocalFocusManager.current
     // 与 executor 共用同一解析器：UI 校验和上游连接用的是同一套规则（含可选端口）。
     val parsedAddress = DnsServer.parseAddress(address)

@@ -344,6 +344,65 @@ class DnsProtocolCacheTest {
         assertFalse(parseDnsQueryFromPacketInto(packet, dnsStart, packet.size, out))
     }
 
+    @Test
+    fun parseDnsQueryRejectsResponsePacket() {
+        // QR=1 的响应报文不能被当作查询解析（reader 只处理查询）。
+        val dnsStart = 28
+        val packet = ByteArray(dnsStart + 12 + exampleQuestion().size)
+        packet[dnsStart + 2] = 0x80.toByte() // QR 位
+        writeUInt16(packet, dnsStart + 4, 1)
+        exampleQuestion().copyInto(packet, destinationOffset = dnsStart + 12)
+
+        val out = MutableDnsQuestion()
+        assertFalse(parseDnsQueryFromPacketInto(packet, dnsStart, packet.size, out))
+    }
+
+    @Test
+    fun parseDnsQueryRejectsCompressionPointerLoop() {
+        // QNAME 为指向自身的压缩指针：跳转超限后必须拒绝而不是死循环/误解析。
+        val dnsStart = 28
+        val packet = ByteArray(dnsStart + 12 + 8)
+        writeUInt16(packet, dnsStart + 4, 1)
+        packet[dnsStart + 12] = 0xC0.toByte()
+        packet[dnsStart + 13] = 12 // 指向自身（相对报文起点）
+        packet[dnsStart + 14] = 0
+        packet[dnsStart + 15] = 1
+        packet[dnsStart + 16] = 0
+        packet[dnsStart + 17] = 1
+
+        val out = MutableDnsQuestion()
+        assertFalse(parseDnsQueryFromPacketInto(packet, dnsStart, packet.size, out))
+    }
+
+    @Test
+    fun cnameTargetThroughCompressionPointerIsMatched() {
+        // CNAME 目标用压缩指针指向问题段域名时应能解出并命中谓词。
+        val question = exampleQuestion()
+        val response = ByteArray(12 + question.size + 2 + 10 + 2)
+        response[0] = 0x12
+        response[1] = 0x34
+        response[2] = 0x81.toByte()
+        response[3] = 0x80.toByte()
+        writeUInt16(response, 4, 1)
+        writeUInt16(response, 6, 1)
+        question.copyInto(response, destinationOffset = 12)
+        var offset = 12 + question.size
+        writeUInt16(response, offset, 0xC00C)
+        offset += 2
+        writeUInt16(response, offset, 5) // CNAME
+        offset += 2
+        writeUInt16(response, offset, 1)
+        offset += 2
+        writeUInt32(response, offset, 3600)
+        offset += 4
+        writeUInt16(response, offset, 2)
+        offset += 2
+        writeUInt16(response, offset, 0xC00C)
+
+        assertTrue(anyCnameTargetMatches(response) { it == "example.com" })
+        assertFalse(anyCnameTargetMatches(response) { it == "other.example.com" })
+    }
+
     private fun buildQueryPacket(): ByteArray {
         val question = exampleQuestion()
         val request = ByteArray(12 + question.size)

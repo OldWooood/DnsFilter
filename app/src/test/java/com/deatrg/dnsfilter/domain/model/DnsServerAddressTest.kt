@@ -1,6 +1,7 @@
 package com.deatrg.dnsfilter.domain.model
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -55,6 +56,29 @@ class DnsServerAddressTest {
         assertNull(DnsServer.parseAddress("-leading.example.com"))
         assertNull(DnsServer.parseAddress("trailing-.example.com"))
         assertNull(DnsServer.parseAddress("under_score.example.com"))
+    }
+
+    @Test
+    fun ipv6WithEmbeddedIpv4IsAccepted() {
+        assertEquals("::ffff:1.2.3.4" to 53, DnsServer.parseAddress("::ffff:1.2.3.4"))
+        assertEquals("::ffff:1.2.3.4" to 5353, DnsServer.parseAddress("[::ffff:1.2.3.4]:5353"))
+    }
+
+    @Test
+    fun hostnameTrailingDotIsNormalizedAway() {
+        assertEquals("dns.example.com" to 53, DnsServer.parseAddress("dns.example.com."))
+        assertEquals("dns.example.com" to 853, DnsServer.parseAddress("dns.example.com.:853"))
+    }
+
+    @Test
+    fun normalizedKeyTreatsEquivalentEndpointsAsSame() {
+        assertEquals(DnsServer.normalizedKey("1.1.1.1"), DnsServer.normalizedKey("1.1.1.1:53"))
+        assertEquals(
+            DnsServer.normalizedKey("DNS.Example.COM."),
+            DnsServer.normalizedKey("dns.example.com")
+        )
+        assertNotEquals(DnsServer.normalizedKey("1.1.1.1"), DnsServer.normalizedKey("1.1.1.1:5353"))
+        assertNotEquals(DnsServer.normalizedKey("1.1.1.1"), DnsServer.normalizedKey("8.8.8.8"))
     }
 
     @Test

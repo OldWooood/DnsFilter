@@ -35,6 +35,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InterruptedIOException
@@ -54,6 +55,13 @@ class DnsVpnService : VpnService() {
         const val MTU = 8000
         private const val UPSTREAM_QUEUE_CAPACITY = 1024
         private const val DNS_HEADER_LENGTH = 12
+
+        // stopVpn 等待旧 DNS 循环完成清理的上限；正常路径远低于此（关闭接口即解阻塞）。
+        private const val LOOP_JOIN_TIMEOUT_MS = 5_000L
+
+        // 阻塞式 TUN read() 返回 0 只应出现在 EOF 附近：短时退避，连续多次则退出循环走自停。
+        private const val MAX_CONSECUTIVE_ZERO_READS = 100
+        private const val ZERO_READ_BACKOFF_MS = 10L
 
         // 虚拟DNS服务器地址（与VPN接口地址不同）
         const val VPN_DNS_V4 = "10.10.10.10"
@@ -269,7 +277,7 @@ class DnsVpnService : VpnService() {
         AppLog.d(TAG) { "VPN established successfully" }
     }
 
-    private fun stopVpn() {
+    private suspend fun stopVpn() {
         if (!isRunning && vpnInterface == null) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -283,9 +291,21 @@ class DnsVpnService : VpnService() {
         // 先关闭接口解除 read() 阻塞，再取消循环协程
         runCatching { vpnInterface?.close() }
         vpnInterface = null
-        dnsLoopJob?.cancel()
+        val loopJob = dnsLoopJob
         dnsLoopJob = null
         dnsQueryExecutor?.shutdown()
+        // 关键：等待旧循环完成清理（其 finally 会关闭与旧接口共用 FD 的输入/输出流
+        // 并清空共享 packetPool）后才释放 lifecycleMutex。若不等待，快速"关→开"时
+        // 新接口可能复用同一 FD 号，旧循环迟到的 stream.close() 会误关新接口。
+        if (loopJob != null) {
+            val joined = withTimeoutOrNull(LOOP_JOIN_TIMEOUT_MS) {
+                loopJob.join()
+                true
+            } ?: false
+            if (!joined) {
+                AppLog.e(TAG) { "Timed out waiting for DNS loop to stop; proceeding" }
+            }
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         AppLog.d(TAG) { "VPN stopped" }
@@ -346,17 +366,27 @@ class DnsVpnService : VpnService() {
 
         AppLog.d(TAG) { "DNS loop started with $slowWorkerCount upstream workers" }
 
+        var consecutiveZeroReads = 0
         try {
             while (isRunning) {
                 val packet = obtainPacket()
                 val length = inputStream.read(packet)
-                if (length <= 0) {
+                if (length < 0) {
+                    // EOF：阻塞式 TUN 流返回 -1 表示已无数据可读，退出循环走下方自停路径，
+                    // 而不是 continue 空转。
                     recyclePacket(packet)
-                    if (length == 0) {
-                        AppLog.w(TAG) { "read() returned 0, no data available" }
+                    break
+                }
+                if (length == 0) {
+                    recyclePacket(packet)
+                    if (++consecutiveZeroReads > MAX_CONSECUTIVE_ZERO_READS) {
+                        AppLog.e(TAG) { "read() returned 0 repeatedly; exiting DNS loop" }
+                        break
                     }
+                    Thread.sleep(ZERO_READ_BACKOFF_MS)
                     continue
                 }
+                consecutiveZeroReads = 0
 
                 var handled = true
                 try {
@@ -385,6 +415,17 @@ class DnsVpnService : VpnService() {
                 packetPool.clear()
             }
             AppLog.d(TAG) { "DNS loop stopped" }
+        }
+
+        // 非预期退出（读取抛错、EOF、持续零读）而 isRunning 仍为 true：此时 VPN 接口
+        // 尚存但无人读包，继续运行只会让所有 DNS 查询超时成黑洞。stopVpn 路径会先把
+        // isRunning 置 false，故这里只命中异常退出——统一自停并同步 UI 状态。
+        if (isRunning) {
+            AppLog.e(TAG) { "DNS loop exited unexpectedly; stopping VPN" }
+            isRunning = false
+            vpnState?.setRunning(false)
+            dnsQueryExecutor?.shutdown()
+            stopSelf()
         }
     }
 

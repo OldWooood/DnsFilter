@@ -49,12 +49,26 @@ data class DnsServer(
                 val portString = trimmed.substring(separator + 1)
                 if (host.isEmpty() || portString.isEmpty()) return null
                 val port = parsePort(portString) ?: return null
-                if (!isValidHostName(host)) return null
-                return host to port
+                val normalizedHost = normalizeHostName(host) ?: return null
+                return normalizedHost to port
             }
 
-            if (!isValidHostName(trimmed)) return null
-            return trimmed to DEFAULT_PORT
+            val normalizedHost = normalizeHostName(trimmed) ?: return null
+            return normalizedHost to DEFAULT_PORT
+        }
+
+        /**
+         * 端点归一化键（host 小写 + 显式端口），用于服务器去重与连接池键一致性：
+         * `1.1.1.1` 与 `1.1.1.1:53`、带尾点与不带尾点、大小写不同的主机名视为同一端点。
+         * 无法解析的地址回退为 trim+小写原文。
+         */
+        fun normalizedKey(address: String): String {
+            val parsed = parseAddress(address)
+            return if (parsed != null) {
+                "${parsed.first.lowercase()}:${parsed.second}"
+            } else {
+                address.trim().lowercase()
+            }
         }
 
         private const val DEFAULT_PORT = 53
@@ -63,6 +77,12 @@ data class DnsServer(
             if (value.isEmpty() || value.length > 5) return null
             if (value.any { !it.isDigit() }) return null
             return value.toIntOrNull()?.takeIf { it in 1..65535 }
+        }
+
+        /** 去掉单个尾点（FQDN 写法）后校验；返回归一化主机名，非法则为 null。 */
+        private fun normalizeHostName(host: String): String? {
+            val normalized = host.removeSuffix(".")
+            return normalized.takeIf { isValidHostName(it) }
         }
 
         /** 粗校验 hostname 标签（ASCII 字母/数字/连字符）；完整解析交给 `InetAddress.getByName`。 */
@@ -75,10 +95,15 @@ data class DnsServer(
             }
         }
 
-        /** 粗校验 IPv6 字面量（仅十六进制与冒号）；完整解析交给 `InetAddress.getByName`。 */
+        /**
+         * 粗校验 IPv6 字面量（大小写十六进制、冒号与点，点用于嵌入式 IPv4
+         * 如 `::ffff:1.2.3.4`）；完整解析交给 `InetAddress.getByName`。
+         */
         private fun looksLikeIpv6Literal(host: String): Boolean {
             if (host.isEmpty() || !host.contains(':')) return false
-            return host.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' }
+            return host.all {
+                it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.'
+            }
         }
     }
 }

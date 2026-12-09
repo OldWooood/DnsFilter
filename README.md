@@ -32,7 +32,7 @@ A fast local DNS filtering proxy for Android. Intercepts DNS queries via Android
 ./gradlew assembleRelease
 ```
 
-APKs are output to `app/build/outputs/apk/release/`. The build generates split APKs per ABI (`armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`) plus a universal APK.
+APKs are output to `app/build/outputs/apk/release/`. The app contains no native code, so the build emits a single universal APK (no ABI splits).
 
 ### Debug Build
 
@@ -51,7 +51,7 @@ APKs are output to `app/build/outputs/apk/release/`. The build generates split A
 | Networking | OkHttp (blocklist downloads), `DatagramSocket` (DNS queries) |
 | Persistence | DataStore Preferences (server/filter settings), file cache (blocklists, 24h freshness window) |
 | Background | Foreground `VpnService` + `AlarmManager` blocklist refresh |
-| Build | Gradle 9.4.1 + AGP 9.1 + Kotlin DSL |
+| Build | Gradle 9.9.3 + AGP 9.2 + Kotlin DSL |
 
 ## Architecture
 

@@ -17,13 +17,14 @@ import com.deatrg.dnsfilter.domain.repository.DnsServerRepository
 import com.deatrg.dnsfilter.domain.repository.FilterListRepository
 import com.deatrg.dnsfilter.service.DnsVpnService
 import com.deatrg.dnsfilter.service.VpnStateHolder
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -38,7 +39,10 @@ enum class VpnError {
     NoBlocklistData,
 
     /** VPN 启动失败或超时 */
-    StartFailed
+    StartFailed,
+
+    /** VPN 停止超时（状态未在限期内变为已停止） */
+    StopFailed
 }
 
 class DashboardViewModel(
@@ -73,9 +77,10 @@ class DashboardViewModel(
     private val _isVpnProcessing = MutableStateFlow(false)
     val isVpnProcessing: StateFlow<Boolean> = _isVpnProcessing.asStateFlow()
 
-    // toggleVpn 的错误事件
-    private val _vpnErrors = MutableSharedFlow<VpnError>(extraBufferCapacity = 1)
-    val vpnErrors: SharedFlow<VpnError> = _vpnErrors.asSharedFlow()
+    // toggleVpn 的错误事件。用缓冲 Channel 而非 SharedFlow(replay=0)：
+    // 旋转/退后台的间隙里没有收集者时，SharedFlow 会直接丢事件，Channel 会缓冲待消费。
+    private val _vpnErrors = Channel<VpnError>(Channel.BUFFERED)
+    val vpnErrors: Flow<VpnError> = _vpnErrors.receiveAsFlow()
 
     // Blocklist 状态
     val isFilterLoaded = filterListRepository.isLoaded
@@ -93,7 +98,7 @@ class DashboardViewModel(
         viewModelScope.launch {
             vpnState.events.collect { event ->
                 if (event is VpnStateHolder.Event.StartFailed) {
-                    _vpnErrors.tryEmit(VpnError.StartFailed)
+                    _vpnErrors.trySend(VpnError.StartFailed)
                 }
             }
         }
@@ -124,7 +129,7 @@ class DashboardViewModel(
                     // 1. 检查是否有启用的 DNS 服务器
                     val enabledCount = dnsServerRepository.dnsServers.first().count { it.isEnabled }
                     if (enabledCount == 0) {
-                        _vpnErrors.tryEmit(VpnError.NoDnsServers)
+                        _vpnErrors.trySend(VpnError.NoDnsServers)
                         return@launch
                     }
 
@@ -132,7 +137,7 @@ class DashboardViewModel(
                     val hasData = ensureBlocklistsReady()
                     if (!hasData) {
                         AppLog.e(TAG) { "No blocklist data available, cannot start VPN" }
-                        _vpnErrors.tryEmit(VpnError.NoBlocklistData)
+                        _vpnErrors.trySend(VpnError.NoBlocklistData)
                         return@launch
                     }
 
@@ -140,7 +145,7 @@ class DashboardViewModel(
                     appContext.startForegroundService(startIntent(appContext))
                     if (!waitForVpnState(true)) {
                         AppLog.e(TAG) { "VPN start timeout" }
-                        _vpnErrors.tryEmit(VpnError.StartFailed)
+                        _vpnErrors.trySend(VpnError.StartFailed)
                     } else {
                         AppLog.d(TAG) { "VPN started successfully" }
                     }
@@ -148,12 +153,19 @@ class DashboardViewModel(
                     appContext.startService(stopIntent(appContext))
                     if (!waitForVpnState(false)) {
                         AppLog.e(TAG) { "VPN stop timeout" }
+                        _vpnErrors.trySend(VpnError.StopFailed)
                     } else {
                         AppLog.d(TAG) { "VPN stopped successfully" }
                     }
                 }
+            } catch (e: CancellationException) {
+                // 取消必须透传：吞掉会破坏结构化并发（且 finally 的调度重置在取消后仍应执行）。
+                throw e
             } catch (e: Exception) {
                 AppLog.e(TAG, e) { "Error toggling VPN" }
+                _vpnErrors.trySend(
+                    if (targetEnabled) VpnError.StartFailed else VpnError.StopFailed
+                )
             } finally {
                 _isVpnProcessing.value = false
             }

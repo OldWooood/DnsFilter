@@ -23,14 +23,24 @@ class FilterListRepositoryImpl(
      * 添加过滤列表 - 立即下载并加载到内存
      */
     override suspend fun addFilterList(list: FilterList) {
-        preferencesManager.editFilterLists { current -> current + list }
+        // URL 去重（scheme/host 大小写与首尾空白不敏感；路径大小写敏感）。
+        var added = false
+        val key = FilterList.normalizedUrlKey(list.url)
+        preferencesManager.editFilterLists { current ->
+            if (current.any { FilterList.normalizedUrlKey(it.url) == key }) {
+                current
+            } else {
+                added = true
+                current + list
+            }
+        }
 
-        // 立即下载
-        if (list.isEnabled) {
+        // 立即下载（重复 URL 已被去重拦截时不再重复下载）
+        if (added && list.isEnabled) {
             domainFilter.downloadFilterList(list)
-            // 更新 filterListsToLoad 并重新加载所有列表到内存
+            // 更新 filterListsToLoad 并加载所有列表到内存（仅一次：
+            // setFilterLists 内部已从缓存发布，此前还叠加 reloadAllFromCache 重复解析）
             syncEnabledLists()
-            domainFilter.reloadAllFromCache()
         }
     }
 
@@ -75,7 +85,9 @@ class FilterListRepositoryImpl(
      * 初始化时从本地缓存加载（不下载）
      */
     override suspend fun loadFilterLists(): Boolean {
-        syncEnabledLists()
+        // 只更新待加载列表，随后由 loadFilterLists 单次加载/下载并发布，
+        // 避免 syncEnabledLists 预加载一遍缓存再重复加载。
+        domainFilter.updateFilterListsToLoad(preferencesManager.filterLists.first())
         return domainFilter.loadFilterLists()
     }
 
@@ -83,7 +95,7 @@ class FilterListRepositoryImpl(
      * 刷新过滤列表（强制重新下载所有列表）
      */
     override suspend fun refreshLists(): Boolean {
-        syncEnabledLists()
+        domainFilter.updateFilterListsToLoad(preferencesManager.filterLists.first())
         return domainFilter.loadFilterLists(forceReload = true)
     }
 

@@ -10,6 +10,7 @@ import com.deatrg.dnsfilter.data.repository.FilterListRepositoryImpl
 import com.deatrg.dnsfilter.domain.repository.DnsServerRepository
 import com.deatrg.dnsfilter.domain.repository.FilterListRepository
 import com.deatrg.dnsfilter.service.VpnStateHolder
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -44,10 +45,23 @@ object ServiceLocator {
     @Volatile
     private var filterListRepository: FilterListRepository? = null
 
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val scope = CoroutineScope(
+        Dispatchers.IO + SupervisorJob() +
+            CoroutineExceptionHandler { _, e ->
+                AppLog.e("ServiceLocator", e) { "Uncaught exception in ServiceLocator scope" }
+            }
+    )
 
+    /**
+     * Idempotent: Application.onCreate always runs first in a process, so the
+     * calls from MainActivity/receiver are safety nets only — keep the first
+     * applicationContext instead of swapping the reference mid-flight.
+     */
+    @Synchronized
     fun init(ctx: Context) {
-        context = ctx.applicationContext
+        if (context == null) {
+            context = ctx.applicationContext
+        }
     }
 
     private fun getContext(): Context {
@@ -60,6 +74,8 @@ object ServiceLocator {
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(10, TimeUnit.SECONDS)
                 .writeTimeout(10, TimeUnit.SECONDS)
+                // 总时限：防止 slow-drip 服务器让单次下载无限期占用（分段超时每次读都重置）。
+                .callTimeout(120, TimeUnit.SECONDS)
                 .build().also { okHttpClient = it }
         }
     }

@@ -3,7 +3,7 @@ import java.util.Properties
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.plugin.compose") version "2.2.21"
+    id("org.jetbrains.kotlin.plugin.compose") version "2.5.0"
 }
 
 // 读取签名配置文件
@@ -13,29 +13,53 @@ if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(FileInputStream(keystorePropertiesFile))
 }
 
+// 签名配置完整性：缺失的必填项在此收集，Release 任务执行前统一校验并给出明确报错，
+// 而不是静默打出未签名包或在配置期因强转崩溃（Debug/单测不受影响）。
+val requiredSigningProperties = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+val missingSigningProperties = requiredSigningProperties.filter {
+    keystoreProperties.getProperty(it).isNullOrBlank()
+}
+
+gradle.taskGraph.whenReady {
+    val releaseTaskRequested = allTasks.any {
+        it.name == "assembleRelease" || it.name == "bundleRelease" || it.name == "packageRelease"
+    }
+    if (releaseTaskRequested && !keystorePropertiesFile.exists()) {
+        throw GradleException(
+            "key.properties not found: release builds must be signed. " +
+                "Create key.properties at the project root (storeFile/storePassword/keyAlias/keyPassword) " +
+                "or build a debug variant instead."
+        )
+    }
+    if (releaseTaskRequested && missingSigningProperties.isNotEmpty()) {
+        throw GradleException(
+            "key.properties is missing required signing properties: ${missingSigningProperties.joinToString()}"
+        )
+    }
+}
+
 android {
     namespace = "com.deatrg.dnsfilter"
-    compileSdk = 35
+    compileSdk = 37
+    compileSdkMinor = 1
 
     defaultConfig {
         applicationId = "com.deatrg.dnsfilter"
         minSdk = 29
-        targetSdk = 35
-        versionCode = 44
-        versionName = "3.2.4"
+        targetSdk = 37
+        versionCode = 45
+        versionName = "3.2.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    // 签名配置
+    // 签名配置（字段缺失时保持为空，由上面的 taskGraph 校验在 Release 任务前拦截）
     signingConfigs {
         create("release") {
-            if (keystorePropertiesFile.exists()) {
-                storeFile = file(keystoreProperties["storeFile"] as String)
-                storePassword = keystoreProperties["storePassword"] as String
-                keyAlias = keystoreProperties["keyAlias"] as String
-                keyPassword = keystoreProperties["keyPassword"] as String
-            }
+            keystoreProperties.getProperty("storeFile")?.let { storeFile = file(it) }
+            storePassword = keystoreProperties.getProperty("storePassword")
+            keyAlias = keystoreProperties.getProperty("keyAlias")
+            keyPassword = keystoreProperties.getProperty("keyPassword")
         }
     }
 
@@ -53,15 +77,8 @@ android {
         }
     }
 
-    // Split APK 配置 - 按 ABI 分割
-    splits {
-        abi {
-            isEnable = true
-            reset()
-            include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
-            isUniversalApk = true  // 同时生成通用 APK
-        }
-    }
+    // 本项目无原生代码（.so），按 ABI 分包只会产生内容等价的重复 APK，
+    // 因此输出单一 universal APK。
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -70,6 +87,14 @@ android {
 
     buildFeatures {
         buildConfig = true
+    }
+
+    testOptions {
+        unitTests {
+            // JVM 单测遇到 Android stub（如 SystemClock）时返回默认值而非抛 Stub!，
+            // 使依赖时钟的纯逻辑（如 DnsQueryExecutor 基础路径）可在单测覆盖。
+            isReturnDefaultValues = true
+        }
     }
 }
 
@@ -89,6 +114,8 @@ dependencies {
     implementation(libs.androidx.ui.graphics)
     implementation(libs.androidx.ui.tooling.preview)
     implementation(libs.androidx.material3)
+    // Dns / FilterAlt / PowerSettingsNew 等图标仅在 extended 集，core 缺失；
+    // release 构建由 R8 裁剪未用图标，体积无实际问题，故保留 extended。
     implementation(libs.androidx.material.icons.extended)
     implementation(libs.androidx.navigation.compose)
 
@@ -100,6 +127,7 @@ dependencies {
 
     debugImplementation(libs.androidx.ui.tooling)
     testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))

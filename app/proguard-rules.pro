@@ -4,10 +4,9 @@
     public static int v(...);
 }
 
-# AppLog wraps android.util.Log; treat d/v as no-side-effect in release
+# AppLog wraps android.util.Log; its debug methods return void (not int).
 -assumenosideeffects class com.deatrg.dnsfilter.AppLog {
-    public static int d(...);
-    public static int v(...);
+    public static void d(...);
 }
 
 # Add project specific ProGuard rules here.
@@ -21,17 +20,17 @@
 # Keep VPN Service (referenced in manifest)
 -keep class com.deatrg.dnsfilter.service.DnsVpnService { *; }
 
-# Keep domain model classes
--keep class com.deatrg.dnsfilter.domain.model.** { *; }
+# Domain models are plain data classes constructed directly (manual JSON
+# encode/decode, no reflection/serialization), so R8 may shrink/rename them.
+# No broad keep needed.
 
 # Keep DataStore
 -keepclassmembers class * extends com.google.protobuf.GeneratedMessageLite { *; }
 
-# OkHttp
+# OkHttp: rely on its bundled consumer ProGuard rules instead of keeping
+# the whole okhttp3.** tree (which defeats shrinking).
 -dontwarn okhttp3.**
 -dontwarn okio.**
--keep class okhttp3.** { *; }
--keep interface okhttp3.** { *; }
 
 # Kotlinx Coroutines
 -keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}

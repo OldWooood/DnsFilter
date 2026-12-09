@@ -49,6 +49,12 @@ class BlocklistCacheManager(private val context: Context) {
          */
         internal fun encodeBlocklistBinary(domains: Set<String>): ByteArray {
             val out = java.io.ByteArrayOutputStream(domains.size.coerceAtMost(1 shl 20) * 24 + 12)
+            writeBlocklistBinary(out, domains)
+            return out.toByteArray()
+        }
+
+        /** 流式写入：大列表直接落盘，不再先在内存拼出完整 ByteArray。 */
+        internal fun writeBlocklistBinary(out: java.io.OutputStream, domains: Set<String>) {
             val data = java.io.DataOutputStream(out)
             data.writeInt(BIN_MAGIC)
             data.writeInt(BIN_VERSION)
@@ -59,16 +65,19 @@ class BlocklistCacheManager(private val context: Context) {
                 data.write(bytes)
             }
             data.flush()
-            return out.toByteArray()
         }
 
         /**
          * 解析二进制缓存；MAGIC/VERSION/长度任一非法即返回 null，
          * 调用方回退到文本缓存。
          */
-        internal fun decodeBlocklistBinary(bytes: ByteArray): Set<String>? {
+        internal fun decodeBlocklistBinary(bytes: ByteArray): Set<String>? =
+            decodeBlocklistBinary(java.io.ByteArrayInputStream(bytes))
+
+        /** 流式解析：不要求先把整个缓存文件读进内存。 */
+        internal fun decodeBlocklistBinary(input: java.io.InputStream): Set<String>? {
             try {
-                val data = java.io.DataInputStream(bytes.inputStream())
+                val data = java.io.DataInputStream(input)
                 if (data.readInt() != BIN_MAGIC) return null
                 if (data.readInt() != BIN_VERSION) return null
                 val count = data.readInt()
@@ -84,7 +93,8 @@ class BlocklistCacheManager(private val context: Context) {
                     domains.add(domain)
                 }
                 // 尾部有多余字节视为损坏，避免半截写入被误用。
-                if (data.available() > 0) return null
+                // 用 read() 探测而非 available()，文件流下同样可靠。
+                if (data.read() != -1) return null
                 return domains
             } catch (_: Exception) {
                 return null
@@ -129,7 +139,7 @@ class BlocklistCacheManager(private val context: Context) {
         val target = getCacheBinFile(filterList.id)
         val tmp = File(cacheDir, cacheBinTmpFileName(filterList.id))
         try {
-            tmp.writeBytes(encodeBlocklistBinary(domains))
+            tmp.outputStream().use { out -> writeBlocklistBinary(out, domains) }
             if (!tmp.renameTo(target)) {
                 // 某些文件系统上 rename 不能覆盖已存在的文件
                 if (target.exists() && !target.delete()) {
@@ -165,13 +175,14 @@ class BlocklistCacheManager(private val context: Context) {
      * 服务器 304 确认内容未变：只刷新时间戳（保留验证器与 domainCount），
      * 不重新解析、不重写数据文件。
      */
-    fun markCacheFresh(filterList: FilterList) {
+    /** [etag]/[lastModified] 可传入 304 响应携带的新验证器，缺省保留既有值。 */
+    fun markCacheFresh(filterList: FilterList, etag: String? = null, lastModified: String? = null) {
         val existing = getMetaCompat(filterList)
         updateMeta(
             filterList,
             domainCount = existing?.domainCount ?: 0,
-            etag = existing?.etag,
-            lastModified = existing?.lastModified
+            etag = etag?.takeIf { it.isNotEmpty() } ?: existing?.etag,
+            lastModified = lastModified?.takeIf { it.isNotEmpty() } ?: existing?.lastModified
         )
     }
 
@@ -187,7 +198,9 @@ class BlocklistCacheManager(private val context: Context) {
         val binFile = getCacheBinFile(filterList.id)
         if (!binFile.exists()) return null
         return try {
-            decodeBlocklistBinary(binFile.readBytes())
+            binFile.inputStream().buffered().use { input ->
+                decodeBlocklistBinary(input)
+            }
         } catch (e: Exception) {
             AppLog.w(TAG) { "Binary cache unreadable for ${filterList.name}" }
             null

@@ -11,10 +11,16 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.BufferedReader
+import java.io.FilterInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.InputStreamReader
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -26,6 +32,17 @@ class DomainFilter(
     companion object {
         private const val TAG = "DomainFilter"
         private const val HTTP_NOT_MODIFIED = 304
+
+        // 下载硬上限：防止误配/恶意服务器用无限流或 slow-drip 耗尽内存与磁盘。
+        // 超限即整单失败且不覆盖旧缓存（见 fetchAndApply）。
+        private const val MAX_DOWNLOAD_BYTES = 64L * 1024 * 1024
+        private const val MAX_DOWNLOAD_LINES = 4_000_000L
+
+        // 与二进制缓存格式上限对齐（decodeBlocklistBinary 同样拒绝超过此数目的文件）。
+        private const val MAX_DOWNLOAD_DOMAINS = BlocklistCacheManager.BIN_MAX_DOMAINS
+
+        // 并行下载上限：用户列表数通常为个位数，此上限只防病态配置下的并发洪泛。
+        private const val MAX_PARALLEL_DOWNLOADS = 4
     }
 
     private val cacheManager = BlocklistCacheManager(context)
@@ -83,6 +100,21 @@ class DomainFilter(
     }
 
     /**
+     * 仅更新待加载列表（不读缓存、不发布），供随后调用 [loadFilterLists] 的
+     * 路径使用，避免"setFilterLists 预加载一遍 + loadFilterLists 再加载一遍"
+     * 的重复全量解析。无启用列表时与 [setFilterLists] 语义一致：清空内存集。
+     */
+    fun updateFilterListsToLoad(filterLists: List<FilterList>) {
+        val enabled = filterLists.filter { it.isEnabled }
+        filterListsToLoad = enabled
+        if (enabled.isEmpty()) {
+            blockedDomains = emptySet()
+            _filterListCount.value = 0
+            _isLoaded.value = true
+        }
+    }
+
+    /**
      * 下载并更新指定过滤列表
      * @return 下载的域名数量，null 表示下载失败
      */
@@ -137,8 +169,12 @@ class DomainFilter(
             if (it.code == HTTP_NOT_MODIFIED) {
                 val cached = cacheManager.loadBlocklist(filterList)
                 if (cached != null) {
-                    // 内容未变：只刷新元数据时间戳，跳过解析与写盘
-                    cacheManager.markCacheFresh(filterList)
+                    // 内容未变：只刷新元数据时间戳（并采纳 304 携带的新验证器），跳过解析与写盘
+                    cacheManager.markCacheFresh(
+                        filterList,
+                        etag = it.header("ETag"),
+                        lastModified = it.header("Last-Modified")
+                    )
                     notifyCacheChanged()
                     AppLog.d(TAG) {
                         "Filter list ${filterList.name} unchanged (304), kept ${cached.size} domains"
@@ -150,16 +186,43 @@ class DomainFilter(
             } else if (it.isSuccessful) {
                 val body = it.body ?: return@withContext DownloadOutcome.Failed
                 val domains = mutableSetOf<String>()
-                BufferedReader(body.charStream()).use { reader ->
-                    reader.lineSequence()
-                        .map { line -> line.trim() }
-                        .filter { line -> line.isNotEmpty() && !line.startsWith("#") }
-                        .forEach { line ->
+                // 流式计数三道上限（字节由 CountingInputStream 在读取层拦截，行/域名在此拦截）；
+                // 任一超限整单失败且不写缓存，避免坏数据覆盖旧的有效规则。
+                var lineCount = 0L
+                var exceededLimit = false
+                try {
+                    val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+                    val counting = CountingInputStream(body.byteStream(), MAX_DOWNLOAD_BYTES)
+                    BufferedReader(InputStreamReader(counting, charset)).use { reader ->
+                        while (true) {
+                            val rawLine = reader.readLine() ?: break
+                            if (++lineCount > MAX_DOWNLOAD_LINES) {
+                                exceededLimit = true
+                                break
+                            }
+                            val line = rawLine.trim()
+                            if (line.isEmpty() || line.startsWith("#")) continue
                             val domain = parseHostLine(line)
                             if (domain != null) {
                                 domains.add(domain)
+                                if (domains.size > MAX_DOWNLOAD_DOMAINS) {
+                                    exceededLimit = true
+                                    break
+                                }
                             }
                         }
+                    }
+                } catch (e: IOException) {
+                    // CountingInputStream 超限（或其它读错误）：与无数据时一致按失败处理。
+                    AppLog.w(TAG) { "Failed to read ${filterList.name}: ${e.message}" }
+                    exceededLimit = true
+                }
+                if (exceededLimit) {
+                    AppLog.w(TAG) {
+                        "Blocklist ${filterList.name} rejected: download limit exceeded " +
+                            "(lines=$lineCount domains=${domains.size})"
+                    }
+                    return@withContext DownloadOutcome.Failed
                 }
 
                 // 保存到缓存（连同验证器头，供下次条件请求使用）
@@ -201,14 +264,17 @@ class DomainFilter(
         _downloadProgress.value = Pair(0, lists.size)
 
         try {
-            // 各列表并行下载/加载，互不阻塞
+            // 各列表并行下载/加载（上限 MAX_PARALLEL_DOWNLOADS 个并发），互不阻塞
             val sources = coroutineScope {
                 val completed = AtomicInteger(0)
+                val semaphore = Semaphore(MAX_PARALLEL_DOWNLOADS)
                 lists.map { filterList ->
                     async {
-                        val result = obtainDomains(filterList, forceReload)
-                        _downloadProgress.value = Pair(completed.incrementAndGet(), lists.size)
-                        result
+                        semaphore.withPermit {
+                            val result = obtainDomains(filterList, forceReload)
+                            _downloadProgress.value = Pair(completed.incrementAndGet(), lists.size)
+                            result
+                        }
                     }
                 }.awaitAll()
             }
@@ -283,6 +349,16 @@ class DomainFilter(
     }
 
     /**
+     * 是否有待加载列表缺缓存或已过 24 小时新鲜度。含同步元数据文件 IO，
+     * 调用方应在 IO 线程执行，且此前已通过 [updateFilterListsToLoad] 设定列表。
+     * 供开机/启动时的"过期补跑"判断使用。
+     */
+    fun hasStaleLists(): Boolean =
+        filterListsToLoad.any { list ->
+            !cacheManager.hasCache(list) || cacheManager.needsUpdate(list)
+        }
+
+    /**
      * 获取指定过滤列表的最后更新时间
      */
     fun getFilterLastUpdated(filterList: FilterList): Long? {
@@ -304,8 +380,14 @@ internal fun parseHostLine(rawLine: String): String? {
 
     val firstWhitespace = line.indexOfFirst { it.isWhitespace() }
     if (firstWhitespace >= 0) {
-        val ip = line.substring(0, firstWhitespace)
-        if (ip != "0.0.0.0" && ip != "127.0.0.1") return null
+        val firstToken = line.substring(0, firstWhitespace)
+        if (firstToken != "0.0.0.0" && firstToken != "127.0.0.1") {
+            // 纯域名行带行内注释/尾随 token（如 "ads.example.com # note"）：
+            // 首 token 本身即域名；但 IP 字面量开头的行仍拒绝（保持历史语义，
+            // 如 "192.168.1.1 ads.example.com" 与 "::1 localhost"）。
+            val domain = firstToken.lowercase().trimEnd('.')
+            return if (domain.contains(".") && !looksLikeIpLiteral(domain)) domain else null
+        }
 
         var domainStart = firstWhitespace + 1
         while (domainStart < line.length && line[domainStart].isWhitespace()) {
@@ -331,4 +413,39 @@ internal fun parseHostLine(rawLine: String): String? {
 /** 仅由数字和点组成（如 `0.0.0.0`）的 token 是 IP 字面量，不是可拦截的域名。 */
 private fun looksLikeIpLiteral(token: String): Boolean {
     return token.isNotEmpty() && token.all { it.isDigit() || it == '.' }
+}
+
+/**
+ * 计数字节的输入流：累计读取超过 [maxBytes] 时抛 [IOException]，
+ * 使下载方可以整单放弃而不继续消耗内存/流量。
+ *
+ * 注意调用方通常在其上套 BufferedReader（默认 8 KB 缓冲预读），
+ * 因此实际多读的字节至多为一个缓冲块量级，相对上限可忽略。
+ */
+internal class CountingInputStream(
+    delegate: InputStream,
+    private val maxBytes: Long
+) : FilterInputStream(delegate) {
+
+    var bytesRead: Long = 0L
+        private set
+
+    override fun read(): Int {
+        val result = super.read()
+        if (result != -1) increment(1)
+        return result
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        val result = super.read(buffer, offset, length)
+        if (result > 0) increment(result)
+        return result
+    }
+
+    private fun increment(count: Int) {
+        bytesRead += count
+        if (bytesRead > maxBytes) {
+            throw IOException("Download exceeds limit of $maxBytes bytes")
+        }
+    }
 }

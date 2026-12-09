@@ -13,6 +13,7 @@
     <string name="dashboard_snackbar_no_dns_servers">Please enable at least one DNS server</string>
     <string name="dashboard_snackbar_no_blocklist">No blocklist data available. Check your filter lists and network connection.</string>
     <string name="dashboard_snackbar_vpn_start_failed">Failed to start VPN. Please try again.</string>
+    <string name="dashboard_snackbar_vpn_stop_failed">Failed to stop VPN. Please try again.</string>
     <string name="status_stopping">Stopping…</string>
     <string name="status_starting">Starting…</string>
     <string name="status_protection_active">Protection Active</string>
@@ -47,12 +48,16 @@
     <string name="dns_server_disabled">Disabled</string>
     <string name="dns_server_delete">Delete</string>
     <string name="dns_servers_reset_defaults">Reset to Defaults</string>
+    <string name="dns_server_delete_message">Are you sure you want to delete "%1$s"?</string>
+    <string name="dns_servers_reset_message">Reset DNS servers to the defaults? Custom servers will be removed.</string>
     <string name="default_dns_tencent">Tencent Public DNS</string>
     <string name="default_dns_tencent_backup">Tencent Public DNS (Backup)</string>
     <string name="default_dns_alibaba">Alibaba Public DNS</string>
     <string name="default_dns_alibaba_backup">Alibaba Public DNS (Backup)</string>
     <string name="action_add">Add</string>
     <string name="action_cancel">Cancel</string>
+    <string name="switch_on">On</string>
+    <string name="switch_off">Off</string>
 
     <!-- Filter Lists -->
     <string name="filter_lists_title">Filter Lists</string>
