@@ -1,6 +1,8 @@
 package com.deatrg.dnsfilter.ui.screens.filterlist
 
 import com.deatrg.dnsfilter.domain.model.FilterList
+import com.deatrg.dnsfilter.domain.model.FilterListOperationResult
+import com.deatrg.dnsfilter.domain.model.FilterRefreshResult
 import com.deatrg.dnsfilter.domain.repository.FilterListRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -16,6 +18,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -41,29 +44,37 @@ class FilterListsViewModelTest {
         var deletedListId: String? = null
         var refreshCalls = 0
         var failWith: Exception? = null
+        var addResult: FilterListOperationResult = FilterListOperationResult.Success
+        var updateResult: FilterListOperationResult = FilterListOperationResult.Success
+        var refreshResult = successfulRefresh()
         val lastUpdatedById = mutableMapOf<String, Long>()
 
-        override suspend fun addFilterList(list: FilterList) {
+        override suspend fun addFilterList(list: FilterList): FilterListOperationResult {
             failWith?.let { throw it }
             addedList = list
             backing.value = backing.value + list
+            return addResult
         }
 
-        override suspend fun updateFilterList(list: FilterList) {
+        override suspend fun updateFilterList(list: FilterList): FilterListOperationResult {
+            failWith?.let { throw it }
             updatedList = list
             backing.value = backing.value.map { if (it.id == list.id) list else it }
+            return updateResult
         }
 
         override suspend fun deleteFilterList(listId: String) {
+            failWith?.let { throw it }
             deletedListId = listId
             backing.value = backing.value.filterNot { it.id == listId }
         }
 
-        override suspend fun loadFilterLists(): Boolean = true
+        override suspend fun loadFilterLists(): FilterRefreshResult = successfulRefresh()
 
-        override suspend fun refreshLists(): Boolean {
+        override suspend fun refreshLists(): FilterRefreshResult {
+            failWith?.let { throw it }
             refreshCalls++
-            return true
+            return refreshResult
         }
 
         override fun getFilterLastUpdated(filterList: FilterList): Long? =
@@ -77,7 +88,7 @@ class FilterListsViewModelTest {
     fun setUp() {
         Dispatchers.setMain(dispatcher)
         repository = FakeFilterListRepository()
-        viewModel = FilterListsViewModel(repository)
+        viewModel = FilterListsViewModel(repository, dispatcher)
     }
 
     @After
@@ -87,7 +98,8 @@ class FilterListsViewModelTest {
 
     @Test
     fun addFilterListCreatesEnabledListWithGeneratedId() = runTest(dispatcher) {
-        viewModel.addFilterList("Mine", "https://example.com/hosts.txt")
+        var dialogClosed = false
+        viewModel.addFilterList("Mine", "https://example.com/hosts.txt") { dialogClosed = true }
         advanceUntilIdle()
 
         val added = repository.addedList
@@ -95,7 +107,39 @@ class FilterListsViewModelTest {
         assertEquals("https://example.com/hosts.txt", added?.url)
         assertTrue(added?.isEnabled == true)
         assertTrue(added?.id?.isNotBlank() == true)
+        assertTrue(dialogClosed)
         assertEquals(1, repository.filterLists.value.size)
+    }
+
+    @Test
+    fun invalidUrlKeepsDialogOpenAndDoesNotCallRepository() = runTest(dispatcher) {
+        var dialogClosed = false
+        viewModel.addFilterList("Mine", "ftp://example.com/hosts.txt") { dialogClosed = true }
+        advanceUntilIdle()
+
+        assertFalse(dialogClosed)
+        assertEquals(null, repository.addedList)
+        assertEquals(FilterListUiEvent.InvalidUrl, viewModel.events.first())
+    }
+
+    @Test
+    fun duplicateUrlEmitsSemanticEvent() = runTest(dispatcher) {
+        repository.addResult = FilterListOperationResult.DuplicateUrl
+        viewModel.addFilterList("Mine", "https://example.com/hosts.txt")
+        advanceUntilIdle()
+
+        assertEquals(FilterListUiEvent.DuplicateUrl, viewModel.events.first())
+    }
+
+    @Test
+    fun savedListWithDownloadFailureEmitsExplicitSavedEvent() = runTest(dispatcher) {
+        repository.addResult = FilterListOperationResult.SavedWithErrors(
+            FilterRefreshResult(false, false, setOf("new-list"))
+        )
+        viewModel.addFilterList("Mine", "https://example.com/hosts.txt")
+        advanceUntilIdle()
+
+        assertEquals(FilterListUiEvent.AddSavedWithErrors, viewModel.events.first())
     }
 
     @Test
@@ -109,6 +153,20 @@ class FilterListsViewModelTest {
         assertEquals("l1", repository.updatedList?.id)
         assertEquals(false, repository.updatedList?.isEnabled)
         assertEquals(false, repository.filterLists.value.single().isEnabled)
+    }
+
+    @Test
+    fun toggleDownloadFailureEmitsSavedWithErrorsEvent() = runTest(dispatcher) {
+        val existing = FilterList(id = "l1", name = "L", url = "https://e.example/h", isEnabled = false)
+        repository.addFilterList(existing)
+        repository.updateResult = FilterListOperationResult.SavedWithErrors(
+            FilterRefreshResult(false, false, setOf("l1"))
+        )
+
+        viewModel.toggleFilterList(existing)
+        advanceUntilIdle()
+
+        assertEquals(FilterListUiEvent.ToggleSavedWithErrors, viewModel.events.first())
     }
 
     @Test
@@ -128,13 +186,22 @@ class FilterListsViewModelTest {
     }
 
     @Test
-    fun operationFailureEmitsErrorEventInsteadOfCrashing() = runTest(dispatcher) {
+    fun partialRefreshWithUsableCacheEmitsPartialFailure() = runTest(dispatcher) {
+        repository.refreshResult = FilterRefreshResult(true, false, setOf("l1"))
+        viewModel.refreshLists()
+        advanceUntilIdle()
+
+        assertEquals(FilterListUiEvent.RefreshPartialFailure, viewModel.events.first())
+    }
+
+    @Test
+    fun operationFailureEmitsLocalizedEventInsteadOfRawException() = runTest(dispatcher) {
         repository.failWith = IllegalStateException("storage boom")
 
         viewModel.addFilterList("Mine", "https://example.com/hosts.txt")
         advanceUntilIdle()
 
-        assertEquals("storage boom", viewModel.errors.first())
+        assertEquals(FilterListUiEvent.AddFailed, viewModel.events.first())
         assertEquals(null, repository.addedList)
     }
 
@@ -143,17 +210,22 @@ class FilterListsViewModelTest {
         val existing = FilterList(id = "l1", name = "Anti-Ad", url = "https://anti-ad.net/domains.txt")
         repository.addFilterList(existing)
         repository.lastUpdatedById["l1"] = 123_456L
-        // cacheVersion 变化触发 UiModel 重新组合（ViewModel 以此为失效信号）。
         repository.cacheVersion.value = 1L
 
-        val collected = async {
-            viewModel.filterListsUi.first { items -> items.isNotEmpty() }
-        }
+        val collected = async { viewModel.filterListsUi.first { items -> items.isNotEmpty() } }
         advanceUntilIdle()
 
         val items = collected.await()
         assertEquals(1, items.size)
         assertEquals(existing, items.single().filterList)
         assertEquals(123_456L, items.single().lastUpdated)
+    }
+
+    private companion object {
+        fun successfulRefresh() = FilterRefreshResult(
+            hasUsableData = true,
+            allListsRefreshed = true,
+            failedListIds = emptySet()
+        )
     }
 }

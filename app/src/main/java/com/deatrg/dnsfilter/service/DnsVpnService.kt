@@ -23,11 +23,13 @@ import com.deatrg.dnsfilter.data.remote.patchDnsErrorResponse
 import com.deatrg.dnsfilter.data.remote.patchDnsResponseForClient
 import com.deatrg.dnsfilter.data.remote.patchDnsTruncatedResponse
 import com.deatrg.dnsfilter.domain.model.DnsServer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.joinAll
@@ -35,7 +37,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InterruptedIOException
@@ -56,9 +57,6 @@ class DnsVpnService : VpnService() {
         private const val UPSTREAM_QUEUE_CAPACITY = 1024
         private const val DNS_HEADER_LENGTH = 12
 
-        // stopVpn 等待旧 DNS 循环完成清理的上限；正常路径远低于此（关闭接口即解阻塞）。
-        private const val LOOP_JOIN_TIMEOUT_MS = 5_000L
-
         // 阻塞式 TUN read() 返回 0 只应出现在 EOF 附近：短时退避，连续多次则退出循环走自停。
         private const val MAX_CONSECUTIVE_ZERO_READS = 100
         private const val ZERO_READ_BACKOFF_MS = 10L
@@ -68,32 +66,43 @@ class DnsVpnService : VpnService() {
         const val VPN_DNS_V6 = "fd00::10"
     }
 
-    private var vpnInterface: ParcelFileDescriptor? = null
-
-    @Volatile
-    private var isRunning = false
-
     private var domainFilter: DomainFilter? = null
-    private var dnsQueryExecutor: DnsQueryExecutor? = null
     private var statisticsBuffer: StatisticsBuffer? = null
     private var vpnState: VpnStateHolder? = null
-
-    @Volatile
-    private var servers: List<DnsServer> = emptyList()
 
     // CNAME 链 blocklist 回调：每个查询在 reader/worker 都要用，提升为字段
     // 避免每次查询重新分配捕获 lambda。
     @Volatile
     private var cnameBlocklistCheck: ((String) -> Boolean)? = null
 
-    // scope 与 service 实例同生命周期，stop 时只取消具体 Job，
-    // 这样快速"关→开"时同一个实例可以直接重启 DNS 循环。
+    // scope 与 service 实例同生命周期；每一轮 VPN 另有独立 Job/scope。
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-    // 串行化 start/stop，避免快速切换时状态交错
+    private class VpnRun(
+        val vpnInterface: ParcelFileDescriptor,
+        val executor: DnsQueryExecutor,
+        initialServers: List<DnsServer>,
+        val job: Job,
+        val scope: CoroutineScope
+    ) {
+        @Volatile
+        var servers: List<DnsServer> = initialServers
+
+        val state = VpnRunState()
+        var loopJob: Job? = null
+
+        val tunLock = Any()
+        var inputStream: FileInputStream? = null
+        var outputStream: FileOutputStream? = null
+        var tunClosed = false
+    }
+
+    // 串行化 start/stop；新 establish 前必须等 activeRun 的 reader 完整退出。
     private val lifecycleMutex = Mutex()
-    private var serversJob: Job? = null
-    private var dnsLoopJob: Job? = null
+
+    @Volatile
+    private var activeRun: VpnRun? = null
+
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
@@ -117,42 +126,10 @@ class DnsVpnService : VpnService() {
         val length: Int
     )
 
-    // CNAME-cloaking verdicts: QNAME -> expiresAtMs (monotonic). Lets repeat
-    // queries for cloaked ad domains answer NXDOMAIN without another upstream
-    // round-trip. Bounded LRU; TTL-capped like ordinary DNS cache entries.
-    private val cnameVerdictLock = Any()
-    @Volatile
-    private var hasCnameVerdicts = false
-    private val cnameBlockedVerdicts =
-        object : LinkedHashMap<String, Long>(256, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean {
-                return size > 1024
-            }
-        }
+    private val cnameVerdicts = CnameVerdictCache()
 
     // 单 Reader 线程复用解析输出槽，避免每次拦截或 L2 命中分配 Pair 与 DnsQuestion。
     private val reusableQuestion = MutableDnsQuestion()
-
-    private fun isCnameBlockedCached(domain: String): Boolean {
-        if (!hasCnameVerdicts) return false
-        val nowMs = SystemClock.elapsedRealtime()
-        return synchronized(cnameVerdictLock) {
-            val expiresAt = cnameBlockedVerdicts[domain] ?: return false
-            if (nowMs >= expiresAt) {
-                cnameBlockedVerdicts.remove(domain)
-                if (cnameBlockedVerdicts.isEmpty()) hasCnameVerdicts = false
-                return false
-            }
-            true
-        }
-    }
-
-    private fun rememberCnameBlocked(domain: String, ttlSeconds: Long, nowMs: Long) {
-        synchronized(cnameVerdictLock) {
-            cnameBlockedVerdicts[domain] = nowMs + ttlSeconds.coerceIn(60L, 7200L) * 1000L
-            hasCnameVerdicts = true
-        }
-    }
 
     // Reuse packet buffers to reduce allocations during DNS bursts.
     private val packetPool = ArrayBlockingQueue<ByteArray>(256)
@@ -170,7 +147,10 @@ class DnsVpnService : VpnService() {
         val isIPv6: Boolean,
         val ipHeaderLength: Int,
         // Reader 线程已算好的 L2/in-flight key，worker 复用以避免重复拼串。
-        val cacheKeyHint: String? = null
+        val cacheKeyHint: String? = null,
+        // 查询发起时的快照；规则或服务器后续发布不得污染本轮结果。
+        val servers: List<DnsServer>,
+        val rulesVersion: Long
     )
 
     override fun onCreate() {
@@ -216,19 +196,14 @@ class DnsVpnService : VpnService() {
     }
 
     private suspend fun startVpn() {
-        if (isRunning || vpnInterface != null) return
+        // activeRun 只有在旧 reader、workers、writer 和队列全部清理后才置空。
+        if (activeRun != null) return
         AppLog.d(TAG) { "Starting VPN service" }
 
-        // shutdown() 是单向的（isShutdown 永久置位）。同一个 service 实例在
-        // 快速"关→开"时会被复用，所以每次启动都换一个全新的 executor；
-        // 否则 socket 池/预热会永久失效，每次查询都要新建 socket。
-        dnsQueryExecutor?.shutdown()
-        dnsQueryExecutor = createQueryExecutor()
-
         val prefsManager = ServiceLocator.providePreferencesManager()
-        // 挂起式读取配置（原实现为 runBlocking 阻塞主线程）
-        servers = prefsManager.dnsServers.first().filter { it.isEnabled }
-        AppLog.d(TAG) { "Loaded ${servers.size} supported DNS servers" }
+        // 挂起式读取配置，不阻塞主线程。
+        val initialServers = prefsManager.dnsServers.first().filter(::isSupportedDnsServer)
+        AppLog.d(TAG) { "Loaded ${initialServers.size} supported DNS servers" }
 
         val builder = Builder()
             .setSession("DnsFilter VPN")
@@ -249,7 +224,10 @@ class DnsVpnService : VpnService() {
         builder.setMetered(false)
 
         // Exclude ourselves from VPN to avoid routing loops
-        runCatching { builder.addDisallowedApplication(packageName) }
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (_: Exception) {
+        }
 
         // establish() 在权限被撤销时抛 SecurityException，返回 null 表示其他失败
         val vpn = try {
@@ -264,56 +242,108 @@ class DnsVpnService : VpnService() {
             return
         }
 
-        vpnInterface = vpn
-        isRunning = true
+        // shutdown() 单向生效，因此每轮使用独立 executor。executor、TUN、Job 和
+        // 初始服务器都由 VpnRun 固定持有，旧 worker 不可能读到下一轮的字段。
+        val executor = createQueryExecutor()
+        val runJob = SupervisorJob(scope.coroutineContext[Job])
+        val run = VpnRun(
+            vpnInterface = vpn,
+            executor = executor,
+            initialServers = initialServers,
+            job = runJob,
+            scope = CoroutineScope(scope.coroutineContext + runJob)
+        )
+        activeRun = run
+        cnameVerdicts.clear()
         vpnState?.setRunning(true)
-        registerNetworkCallback()
-        startDnsServerTracking(prefsManager)
+        registerNetworkCallback(run)
+        startDnsServerTracking(run, prefsManager)
+        startRuleTracking(run)
         startForeground(VpnNotifications.NOTIFICATION_ID, createNotification())
-        dnsLoopJob = scope.launch { runDnsLoop(vpn) }
+        run.loopJob = run.scope.launch { runDnsLoop(run) }
         // Warm connected UDP sockets now so the first real queries skip
         // the create + protect() cost (P1-1).
-        scope.launch { dnsQueryExecutor?.prewarm(servers) }
+        run.scope.launch { executor.prewarm(run.servers) }
         AppLog.d(TAG) { "VPN established successfully" }
     }
 
-    private suspend fun stopVpn() {
-        if (!isRunning && vpnInterface == null) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+    private suspend fun stopVpn(expectedRun: VpnRun? = null) {
+        val run = activeRun
+        if (run == null || (expectedRun != null && run !== expectedRun)) {
+            if (expectedRun == null) {
+                cnameVerdicts.clear()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
             return
         }
-        isRunning = false
+
+        run.state.requestStop()
         vpnState?.setRunning(false)
-        serversJob?.cancel()
-        serversJob = null
         unregisterNetworkCallback()
-        // 先关闭接口解除 read() 阻塞，再取消循环协程
-        runCatching { vpnInterface?.close() }
-        vpnInterface = null
-        val loopJob = dnsLoopJob
-        dnsLoopJob = null
-        dnsQueryExecutor?.shutdown()
-        // 关键：等待旧循环完成清理（其 finally 会关闭与旧接口共用 FD 的输入/输出流
-        // 并清空共享 packetPool）后才释放 lifecycleMutex。若不等待，快速"关→开"时
-        // 新接口可能复用同一 FD 号，旧循环迟到的 stream.close() 会误关新接口。
-        if (loopJob != null) {
-            val joined = withTimeoutOrNull(LOOP_JOIN_TIMEOUT_MS) {
-                loopJob.join()
-                true
-            } ?: false
-            if (!joined) {
-                AppLog.e(TAG) { "Timed out waiting for DNS loop to stop; proceeding" }
-            }
+        // 先关闭接口解除 read() 阻塞；executor.shutdown() 再取消本轮 race/refresh，
+        // runJob.cancel() 停止 reader/worker/writer。队列只关闭、排空，不继续查询。
+        closeTun(run)
+        run.executor.shutdown()
+        run.job.cancel()
+        try {
+            // 不使用超时后强行 establish：旧流迟到的 close() 可能命中系统复用的 FD。
+            // executor 的取消和 TUN close 已解除所有阻塞，必须等旧轮完整退场。
+            run.loopJob?.join()
+        } finally {
+            run.state.completeStop()
+            if (activeRun === run) activeRun = null
+            cnameVerdicts.clear()
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         AppLog.d(TAG) { "VPN stopped" }
     }
 
-    private suspend fun runDnsLoop(vpn: ParcelFileDescriptor) {
-        val inputStream = FileInputStream(vpn.fileDescriptor)
-        val outputStream = FileOutputStream(vpn.fileDescriptor)
+    /** Opens streams only while this run still owns the TUN; every failure closes it once. */
+    private fun openTunStreams(run: VpnRun): Pair<FileInputStream, FileOutputStream>? =
+        synchronized(run.tunLock) {
+            if (!run.state.isRunning || run.tunClosed) return@synchronized null
+            try {
+                val input = FileInputStream(run.vpnInterface.fileDescriptor)
+                run.inputStream = input
+                val output = FileOutputStream(run.vpnInterface.fileDescriptor)
+                run.outputStream = output
+                input to output
+            } catch (e: Exception) {
+                closeTunLocked(run)
+                throw e
+            }
+        }
+
+    /** Idempotent across reader cleanup, ACTION_STOP and onDestroy; safe against FD reuse. */
+    private fun closeTun(run: VpnRun) = synchronized(run.tunLock) {
+        closeTunLocked(run)
+    }
+
+    private fun closeTunLocked(run: VpnRun) {
+        if (run.tunClosed) return
+        run.tunClosed = true
+        try {
+            run.inputStream?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            run.outputStream?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            run.vpnInterface.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private suspend fun runDnsLoop(run: VpnRun) {
+        val streams = openTunStreams(run) ?: return
+        val inputStream = streams.first
+        val outputStream = streams.second
+        // 只 close，不 cancel Channel：finally 必须在所有 child 退出后显式 drain，
+        // 否则 Channel.cancel 可能直接丢弃尚未回收的 packet。
         val upstreamQueue = Channel<UpstreamTask>(capacity = UPSTREAM_QUEUE_CAPACITY)
         val responseQueue = Channel<QueuedResponse>(capacity = UPSTREAM_QUEUE_CAPACITY)
 
@@ -328,7 +358,7 @@ class DnsVpnService : VpnService() {
         }
 
         // Single writer for worker responses; the reader never enqueues here.
-        val writerJob = scope.launch(Dispatchers.IO) {
+        val writerJob = run.scope.launch(Dispatchers.IO) {
             for (queued in responseQueue) {
                 try {
                     writePacket(queued.packet, queued.length)
@@ -341,16 +371,18 @@ class DnsVpnService : VpnService() {
         }
 
         val slowWorkers = List(slowWorkerCount) {
-            scope.launch(Dispatchers.IO) {
+            run.scope.launch(Dispatchers.IO) {
                 for (task in upstreamQueue) {
                     // Buffer ownership: each path below enqueues task.packet into
                     // responseQueue exactly once; recycle locally only when nothing
                     // was enqueued (e.g. send threw during shutdown).
                     var enqueued = false
                     try {
-                        val result = queryUpstream(task)
+                        val result = queryUpstream(run, task)
                         deliverUpstreamResult(task, result, responseQueue)
                         enqueued = true
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         AppLog.e(TAG) { "Error in upstream worker: ${e.message}" }
                         // 让客户端立即收到 SERVFAIL 而不是等到超时
@@ -368,7 +400,7 @@ class DnsVpnService : VpnService() {
 
         var consecutiveZeroReads = 0
         try {
-            while (isRunning) {
+            while (run.state.isRunning) {
                 val packet = obtainPacket()
                 val length = inputStream.read(packet)
                 if (length < 0) {
@@ -390,7 +422,7 @@ class DnsVpnService : VpnService() {
 
                 var handled = true
                 try {
-                    handled = processPacket(packet, length, upstreamQueue, writePacket)
+                    handled = processPacket(run, packet, length, upstreamQueue, writePacket)
                 } catch (e: Exception) {
                     AppLog.e(TAG) { "Error while processing packet: ${e.message}" }
                 }
@@ -402,30 +434,37 @@ class DnsVpnService : VpnService() {
         } catch (e: Exception) {
             AppLog.e(TAG, e) { "Error in DNS loop" }
         } finally {
-            // stopVpn 可能已取消本协程；清理必须继续执行完。
-            // 关闭顺序：先停上游队列让 workers 排空并把响应送入
-            // responseQueue，再关响应队列让 writer 排空，最后关流。
+            // stopVpn 可能已取消本协程；清理必须继续，但绝不能排空上游查询。
+            // 先取消本轮所有 child，再关流解除 writer 的阻塞写，等待生产/消费者
+            // 都退出后才 drain，保证每个 packet 恰好由唯一 owner 回收一次。
             withContext(NonCancellable) {
+                run.job.cancel()
                 upstreamQueue.close()
-                slowWorkers.joinAll()
                 responseQueue.close()
+                closeTun(run)
+                slowWorkers.joinAll()
                 writerJob.join()
-                runCatching { inputStream.close() }
-                runCatching { outputStream.close() }
+                val queuedPackets = PacketQueueCleanup.drain(
+                    upstreamQueue, UpstreamTask::packet, ::recyclePacket
+                )
+                val queuedResponses = PacketQueueCleanup.drain(
+                    responseQueue, QueuedResponse::packet, ::recyclePacket
+                )
+                if (queuedPackets + queuedResponses > 0) {
+                    AppLog.d(TAG) {
+                        "Recycled ${queuedPackets + queuedResponses} packets from cancelled queues"
+                    }
+                }
                 packetPool.clear()
             }
             AppLog.d(TAG) { "DNS loop stopped" }
         }
 
-        // 非预期退出（读取抛错、EOF、持续零读）而 isRunning 仍为 true：此时 VPN 接口
-        // 尚存但无人读包，继续运行只会让所有 DNS 查询超时成黑洞。stopVpn 路径会先把
-        // isRunning 置 false，故这里只命中异常退出——统一自停并同步 UI 状态。
-        if (isRunning) {
+        // 非预期退出时通过 service scope 走同一条串行 stop 路径。传入 run 防止
+        // 迟到的自停误伤未来新轮；stopVpn 会等本 reader 完全结束再返回。
+        if (run.state.isRunning) {
             AppLog.e(TAG) { "DNS loop exited unexpectedly; stopping VPN" }
-            isRunning = false
-            vpnState?.setRunning(false)
-            dnsQueryExecutor?.shutdown()
-            stopSelf()
+            launchLifecycle { stopVpn(run) }
         }
     }
 
@@ -435,6 +474,7 @@ class DnsVpnService : VpnService() {
      * @return true 表示包的所有权仍在调用方（缓冲区可回收）；false 表示已移交上游队列。
      */
     private fun processPacket(
+        run: VpnRun,
         packet: ByteArray,
         length: Int,
         upstreamQueue: Channel<UpstreamTask>,
@@ -461,9 +501,12 @@ class DnsVpnService : VpnService() {
         val qtype = parsed.qtype
         val qclass = parsed.qclass
         val questionEndOffset = parsed.questionEndOffset
+        val filter = domainFilter
+        val rulesVersion = filter?.rulesVersion?.value ?: 0L
+        val serversSnapshot = run.servers
 
         // 检查拦截；24 小时 SOA TTL 交由 Android Resolver 负缓存。
-        if (domainFilter?.isDomainBlocked(domain) == true) {
+        if (filter?.isDomainBlocked(domain) == true) {
             AppLog.d(TAG) { "Domain $domain is blocked" }
             statisticsBuffer?.recordQuery(blocked = true, responseTime = 0, includeInAvg = false)
             val dnsResponseLength = patchBlockedNxDomainResponse(packet, dnsStart, questionEndOffset)
@@ -471,8 +514,11 @@ class DnsVpnService : VpnService() {
             return true
         }
 
-        // CNAME-cloaking 判决缓存：命中则直接 NXDOMAIN，跳过上游（无条目时无锁无系统调用快速跳过）。
-        if (isCnameBlockedCached(domain)) {
+        // CNAME 判决按 rulesVersion 分代；即使 StateFlow collector 尚未调度，
+        // 新规则发布后的 reader 也会同步失效旧 verdict。
+        if (cnameVerdicts.hasVerdicts(rulesVersion) &&
+            cnameVerdicts.isBlocked(domain, rulesVersion, SystemClock.elapsedRealtime())
+        ) {
             AppLog.d(TAG) { "Domain $domain is CNAME-cloak blocked (cached)" }
             statisticsBuffer?.recordQuery(blocked = true, responseTime = 0, includeInAvg = false)
             val dnsResponseLength = patchBlockedNxDomainResponse(packet, dnsStart, questionEndOffset)
@@ -480,40 +526,38 @@ class DnsVpnService : VpnService() {
             return true
         }
 
-        // Cache key 只算一次，miss 时复用给 executor，避免重复拼串与二次 L2 查询。
-        val executor = dnsQueryExecutor
-        val cacheKey = executor?.cacheKeyFor(domain, qtype, qclass)
-        if (executor != null && cacheKey != null) {
-            // L2 命中（含 Serve-Stale）快路径：应答单次拷贝就地写进 packet（TTL aging/stale stamp
-            // + TXID/RD 还原在副本上完成），热点临期或 stale 条目同时触发后台刷新。
-            val servedLength = executor.serveCachedResponseForClient(
-                key = cacheKey,
-                query = packet,
-                queryOffset = dnsStart,
-                queryLength = length - dnsStart,
-                dest = packet,
-                destOffset = dnsStart,
-                destCapacity = packet.size - dnsStart,
-                domain = domain,
-                servers = servers,
-                qtype = qtype,
-                cnameBlocklistCheck = cnameBlocklistCheck
-            )
-            if (servedLength != DnsQueryExecutor.CACHED_SERVE_MISS) {
-                statisticsBuffer?.recordQuery(blocked = false, responseTime = 0, includeInAvg = false)
-                if (servedLength == DnsQueryExecutor.CACHED_SERVE_OVERFLOW) {
-                    // 缓存应答塞不进包缓冲：与 sendDnsPayload 一致，回 TC=1。
-                    AppLog.d(TAG) { "DNS L2 cache hit too large: $domain" }
-                    val truncatedLength = patchDnsTruncatedResponse(
-                        packet, dnsStart, questionEndOffset
-                    )
-                    writePrebuiltResponseDirect(packet, isIPv6, headerLength, srcPort, truncatedLength, writePacket)
-                } else {
-                    AppLog.d(TAG) { "DNS L2 cache hit: $domain" }
-                    writePrebuiltResponseDirect(packet, isIPv6, headerLength, srcPort, servedLength, writePacket)
-                }
-                return true
+        // Cache key 只算一次，miss 时复用给本轮固定 executor，避免重复拼串与二次 L2 查询。
+        val executor = run.executor
+        val cacheKey = executor.cacheKeyFor(domain, qtype, qclass)
+        // L2 命中（含 Serve-Stale）快路径：应答单次拷贝就地写进 packet（TTL aging/stale stamp
+        // + TXID/RD 还原在副本上完成），热点临期或 stale 条目同时触发后台刷新。
+        val servedLength = executor.serveCachedResponseForClient(
+            key = cacheKey,
+            query = packet,
+            queryOffset = dnsStart,
+            queryLength = length - dnsStart,
+            dest = packet,
+            destOffset = dnsStart,
+            destCapacity = packet.size - dnsStart,
+            domain = domain,
+            servers = serversSnapshot,
+            qtype = qtype,
+            cnameBlocklistCheck = cnameBlocklistCheck
+        )
+        if (servedLength != DnsQueryExecutor.CACHED_SERVE_MISS) {
+            statisticsBuffer?.recordQuery(blocked = false, responseTime = 0, includeInAvg = false)
+            if (servedLength == DnsQueryExecutor.CACHED_SERVE_OVERFLOW) {
+                // 缓存应答塞不进包缓冲：与 sendDnsPayload 一致，回 TC=1。
+                AppLog.d(TAG) { "DNS L2 cache hit too large: $domain" }
+                val truncatedLength = patchDnsTruncatedResponse(
+                    packet, dnsStart, questionEndOffset
+                )
+                writePrebuiltResponseDirect(packet, isIPv6, headerLength, srcPort, truncatedLength, writePacket)
+            } else {
+                AppLog.d(TAG) { "DNS L2 cache hit: $domain" }
+                writePrebuiltResponseDirect(packet, isIPv6, headerLength, srcPort, servedLength, writePacket)
             }
+            return true
         }
 
         // 仅在 L2 Miss 需送往上游队列时才分配 DnsQuestion 与 UpstreamTask。
@@ -525,7 +569,9 @@ class DnsVpnService : VpnService() {
             srcPort = srcPort,
             isIPv6 = isIPv6,
             ipHeaderLength = headerLength,
-            cacheKeyHint = cacheKey
+            cacheKeyHint = cacheKey,
+            servers = serversSnapshot,
+            rulesVersion = rulesVersion
         )
         if (!upstreamQueue.trySend(task).isSuccess) {
             // Queue full: return SERVFAIL immediately instead of blocking the main loop
@@ -561,8 +607,8 @@ class DnsVpnService : VpnService() {
         }
     }
 
-    private suspend fun queryUpstream(task: UpstreamTask): DnsQueryResult {
-        if (servers.isEmpty()) {
+    private suspend fun queryUpstream(run: VpnRun, task: UpstreamTask): DnsQueryResult {
+        if (task.servers.isEmpty()) {
             AppLog.e(TAG) { "No DNS servers available" }
             return DnsQueryResult(false, null, 0, "No DNS servers available")
         }
@@ -570,9 +616,9 @@ class DnsVpnService : VpnService() {
         // Reader 已做过一次 L2 fresh 查询，这里跳过以避免双重查找；stale/
         // SERVFAIL 标记与 in-flight 合并仍由 executor 处理。CNAME 链检查通过
         // 回调完成，命中时 executor 直接返回 blocked verdict 且不污染缓存。
-        return dnsQueryExecutor?.query(
+        return run.executor.query(
             domain = task.question.domain,
-            servers = servers,
+            servers = task.servers,
             query = task.packet,
             queryOffset = task.dnsStart,
             queryLength = task.dnsLength,
@@ -581,7 +627,7 @@ class DnsVpnService : VpnService() {
             skipCacheLookup = true,
             cacheKeyHint = task.cacheKeyHint,
             cnameBlocklistCheck = cnameBlocklistCheck
-        ) ?: DnsQueryResult(false, null, 0, "Executor not initialized")
+        )
     }
 
     private suspend fun deliverUpstreamResult(
@@ -591,12 +637,17 @@ class DnsVpnService : VpnService() {
     ) {
         val responseBytes = result.responseBytes
         if (result.success && responseBytes != null) {
-            if (result.blocked) {
-                // CNAME 链命中 blocklist：回 NXDOMAIN 并记住判决，后续同 QNAME
-                // 直接拦截不再走上游。
+            val currentRulesVersion = domainFilter?.rulesVersion?.value ?: 0L
+            if (result.blocked && task.rulesVersion == currentRulesVersion) {
+                // CNAME 链命中 blocklist：回 NXDOMAIN 并记住判决。若规则已换代，
+                // 旧查询不得重新写入 verdict，下面会交付其普通 DNS 应答。
                 val verdictTtl = minAnswerTtlSeconds(responseBytes) ?: 3600L
-                rememberCnameBlocked(
-                    task.question.domain, verdictTtl, SystemClock.elapsedRealtime()
+                cnameVerdicts.remember(
+                    domain = task.question.domain,
+                    ttlSeconds = verdictTtl,
+                    nowMs = SystemClock.elapsedRealtime(),
+                    queryRulesVersion = task.rulesVersion,
+                    currentRulesVersion = currentRulesVersion
                 )
                 AppLog.d(TAG) { "DNS CNAME-cloak blocked: ${task.question.domain}" }
                 statisticsBuffer?.recordQuery(blocked = true, responseTime = 0, includeInAvg = false)
@@ -693,59 +744,74 @@ class DnsVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        // 系统直接销毁服务时的同步清理路径，不能依赖协程调度。
-        isRunning = false
+        // 不在主线程 runBlocking/join。close + shutdown + cancel 会唤醒旧流，
+        // runDnsLoop 的 NonCancellable 清理段随后负责 join 并回收两条队列。
+        val run = activeRun
+        run?.state?.requestStop()
+        activeRun = null
+        cnameVerdicts.clear()
         vpnState?.setRunning(false)
-        serversJob?.cancel()
-        serversJob = null
         unregisterNetworkCallback()
-        runCatching { vpnInterface?.close() }
-        vpnInterface = null
-        dnsLoopJob?.cancel()
-        dnsLoopJob = null
-        dnsQueryExecutor?.shutdown()
-        dnsQueryExecutor = null
+        run?.let(::closeTun)
+        run?.executor?.shutdown()
+        run?.job?.cancel()
+        // 禁止已排队的 start/stop 在销毁后再次 establish；每轮清理仍可在
+        // NonCancellable 中完成，不依赖 service scope 再启动新协程。
+        scope.cancel()
         super.onDestroy()
     }
 
-    private fun startDnsServerTracking(preferencesManager: com.deatrg.dnsfilter.data.local.PreferencesManager) {
-        serversJob?.cancel()
-        serversJob = scope.launch {
+    private fun startRuleTracking(run: VpnRun) {
+        val filter = domainFilter ?: return
+        run.scope.launch {
+            filter.rulesVersion.collect(cnameVerdicts::updateRulesVersion)
+        }
+    }
+
+    private fun startDnsServerTracking(
+        run: VpnRun,
+        preferencesManager: com.deatrg.dnsfilter.data.local.PreferencesManager
+    ) {
+        run.scope.launch {
             preferencesManager.dnsServers.collect { updatedServers ->
                 val newServers = updatedServers.filter(::isSupportedDnsServer)
                 // 只有真正参与竞速的地址集合变化才需要清 L2：改名/排序不应
                 // 让用户平白损失缓存（清缓存意味着下一轮全部回源）。
-                val addressesChanged = servers.mapTo(HashSet()) { it.address } !=
+                val addressesChanged = run.servers.mapTo(HashSet()) { it.address } !=
                     newServers.mapTo(HashSet()) { it.address }
-                servers = newServers
+                run.servers = newServers
                 if (addressesChanged) {
-                    invalidateResponseCache("upstream DNS servers changed")
+                    // 先移除已删除地址的 socket/endpoint，再使 L2 失效并预热新集合。
+                    run.executor.updateServers(newServers)
+                    invalidateResponseCache(run, "upstream DNS servers changed")
                     // New addresses start with empty socket pools: warm them in
                     // the background so first queries skip create+protect.
-                    scope.launch { dnsQueryExecutor?.prewarm(newServers) }
+                    run.scope.launch { run.executor.prewarm(newServers) }
                 }
-                AppLog.d(TAG) { "Updated active DNS servers: ${servers.size}" }
+                AppLog.d(TAG) { "Updated active DNS servers: ${run.servers.size}" }
             }
         }
     }
 
-    private fun registerNetworkCallback() {
+    private fun registerNetworkCallback(run: VpnRun) {
         if (networkCallback != null) return
         val connectivityManager = getSystemService(ConnectivityManager::class.java)
         activeNetwork = connectivityManager.activeNetwork
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                if (!run.state.isRunning || activeRun !== run) return
                 val previous = activeNetwork
                 activeNetwork = network
                 if (previous != network) {
-                    softenResponseCacheForNetwork("default network changed")
+                    softenResponseCacheForNetwork(run, "default network changed")
                 }
             }
 
             override fun onLost(network: Network) {
+                if (!run.state.isRunning || activeRun !== run) return
                 if (activeNetwork == network) {
                     activeNetwork = null
-                    softenResponseCacheForNetwork("default network lost")
+                    softenResponseCacheForNetwork(run, "default network lost")
                 }
             }
         }
@@ -769,8 +835,8 @@ class DnsVpnService : VpnService() {
         }
     }
 
-    private fun invalidateResponseCache(reason: String) {
-        dnsQueryExecutor?.clearResponseCache()
+    private fun invalidateResponseCache(run: VpnRun, reason: String) {
+        run.executor.clearResponseCache()
         AppLog.d(TAG) { "DNS L2 cache cleared: $reason" }
     }
 
@@ -778,9 +844,9 @@ class DnsVpnService : VpnService() {
      * 切网时只丢弃 in-flight 合并（旧网络上的抓包不能再被 join），L2 条目
      * 保留：过期行以 serve-stale 先行应答并后台刷新，避免冷启动风暴。
      */
-    private fun softenResponseCacheForNetwork(reason: String) {
-        dnsQueryExecutor?.onDefaultNetworkChanged()
-        scope.launch { dnsQueryExecutor?.prewarm(servers) }
+    private fun softenResponseCacheForNetwork(run: VpnRun, reason: String) {
+        run.executor.onDefaultNetworkChanged()
+        run.scope.launch { run.executor.prewarm(run.servers) }
         AppLog.d(TAG) { "DNS L2 cache kept for stale-serve: $reason" }
     }
 

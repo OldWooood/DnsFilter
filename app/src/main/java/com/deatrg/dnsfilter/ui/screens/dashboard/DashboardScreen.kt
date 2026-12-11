@@ -2,6 +2,10 @@ package com.deatrg.dnsfilter.ui.screens.dashboard
 
 import android.Manifest
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -38,18 +42,25 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.deatrg.dnsfilter.R
@@ -58,19 +69,21 @@ import com.deatrg.dnsfilter.ui.components.PageHeader
 import com.deatrg.dnsfilter.ui.components.SectionLabel
 import com.deatrg.dnsfilter.ui.components.StatusDot
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 @Composable
 fun DashboardScreen(
     viewModel: DashboardViewModel = viewModel(factory = DashboardViewModel.Factory)
 ) {
-    val isRunning by viewModel.isVpnRunning.collectAsStateWithLifecycle(initialValue = false)
-    val isProcessing by viewModel.isVpnProcessing.collectAsStateWithLifecycle(initialValue = false)
-    val statistics by viewModel.statistics.collectAsStateWithLifecycle(initialValue = null)
-    val filterCount by viewModel.filterListCount.collectAsStateWithLifecycle(initialValue = 0)
-    val isFilterLoading by viewModel.isFilterLoading.collectAsStateWithLifecycle(initialValue = false)
-    val downloadProgress by viewModel.downloadProgress.collectAsStateWithLifecycle(initialValue = null)
+    val isRunning by viewModel.isVpnRunning.collectAsStateWithLifecycle()
+    val isProcessing by viewModel.isVpnProcessing.collectAsStateWithLifecycle()
+    val statistics by viewModel.statistics.collectAsStateWithLifecycle()
+    val filterCount by viewModel.filterListCount.collectAsStateWithLifecycle()
+    val isFilterLoading by viewModel.isFilterLoading.collectAsStateWithLifecycle()
+    val downloadProgress by viewModel.downloadProgress.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
 
@@ -123,8 +136,31 @@ fun DashboardScreen(
     }
 
     // 经 LocalConfiguration 读取 locale（可观察），语言变化时自动重组重算。
+    // revision 在恢复前台、系统时间/时区变化及午夜时更新，避免跨日后仍显示旧日期。
     val locale = LocalConfiguration.current.locales[0]
-    val dateLabel = remember(locale) {
+    var dateRevision by remember { mutableIntStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        dateRevision++
+    }
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                dateRevision++
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_DATE_CHANGED)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }
+        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        onDispose { context.unregisterReceiver(receiver) }
+    }
+    LaunchedEffect(dateRevision) {
+        delay(millisUntilNextMidnight(System.currentTimeMillis()))
+        dateRevision++
+    }
+    val dateLabel = remember(locale, dateRevision) {
         SimpleDateFormat("EEEE · MMM d", locale).format(Date())
     }
 
@@ -247,15 +283,27 @@ private fun ProtectionPanel(
                     if (total > 0) current.toFloat() / total else 0f
                 }
                 if (progress == null) {
+                    val progressDescription = stringResource(
+                        R.string.dashboard_download_progress_indeterminate
+                    )
                     LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { contentDescription = progressDescription },
                         color = contentColor,
                         trackColor = contentColor.copy(alpha = 0.15f)
                     )
                 } else {
+                    val progressDescription = stringResource(
+                        R.string.dashboard_download_progress,
+                        downloadProgress.first,
+                        downloadProgress.second
+                    )
                     LinearProgressIndicator(
                         progress = { progress },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { contentDescription = progressDescription },
                         color = contentColor,
                         trackColor = contentColor.copy(alpha = 0.15f)
                     )
@@ -289,12 +337,13 @@ private fun ProtectionPanel(
 }
 
 @Composable
-private fun ActivityPanel(statistics: DnsStatistics?) {
+private fun ActivityPanel(statistics: DnsStatistics) {
     val locale = LocalConfiguration.current.locales[0]
-    val total = statistics?.totalQueries ?: 0
-    val blocked = statistics?.blockedQueries ?: 0
-    val average = statistics?.averageResponseTime ?: 0
+    val total = statistics.totalQueries
+    val blocked = statistics.blockedQueries
+    val average = statistics.averageResponseTime
     val blockRate = if (total == 0L) 0f else blocked.toFloat() / total
+    val blockRateLabel = String.format(locale, "%.1f%%", blockRate * 100f)
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -323,9 +372,15 @@ private fun ActivityPanel(statistics: DnsStatistics?) {
             }
 
             Spacer(Modifier.height(10.dp))
+            val progressDescription = stringResource(
+                R.string.dashboard_block_rate_progress,
+                blockRateLabel
+            )
             LinearProgressIndicator(
                 progress = { blockRate.coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { contentDescription = progressDescription },
                 color = MaterialTheme.colorScheme.primary,
                 trackColor = MaterialTheme.colorScheme.surfaceVariant
             )
@@ -333,10 +388,7 @@ private fun ActivityPanel(statistics: DnsStatistics?) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             MetricRow(stringResource(R.string.stat_blocked), formatLargeNumber(blocked, locale))
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            MetricRow(
-                stringResource(R.string.stat_block_rate),
-                String.format(locale, "%.1f%%", blockRate * 100f)
-            )
+            MetricRow(stringResource(R.string.stat_block_rate), blockRateLabel)
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             MetricRow(stringResource(R.string.stat_avg_response), "${average}ms")
         }
@@ -366,4 +418,16 @@ private fun formatLargeNumber(number: Long, locale: Locale): String = when {
     number >= 1_000_000 -> String.format(locale, "%.1fM", number / 1_000_000.0)
     number >= 1_000 -> String.format(locale, "%.1fK", number / 1_000.0)
     else -> number.toString()
+}
+
+private fun millisUntilNextMidnight(now: Long): Long {
+    val nextMidnight = Calendar.getInstance().apply {
+        timeInMillis = now
+        add(Calendar.DAY_OF_YEAR, 1)
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
+    return (nextMidnight - now).coerceAtLeast(1000L)
 }

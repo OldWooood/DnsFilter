@@ -41,6 +41,7 @@ gradle.taskGraph.whenReady {
 android {
     namespace = "com.deatrg.dnsfilter"
     compileSdk = 37
+    // Compose 1.13 AAR metadata requires the 37.1 platform.
     compileSdkMinor = 1
 
     defaultConfig {
@@ -89,13 +90,6 @@ android {
         buildConfig = true
     }
 
-    testOptions {
-        unitTests {
-            // JVM 单测遇到 Android stub（如 SystemClock）时返回默认值而非抛 Stub!，
-            // 使依赖时钟的纯逻辑（如 DnsQueryExecutor 基础路径）可在单测覆盖。
-            isReturnDefaultValues = true
-        }
-    }
 }
 
 kotlin {
@@ -127,6 +121,7 @@ dependencies {
 
     debugImplementation(libs.androidx.ui.tooling)
     testImplementation(libs.junit)
+    testImplementation(libs.json)
     testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

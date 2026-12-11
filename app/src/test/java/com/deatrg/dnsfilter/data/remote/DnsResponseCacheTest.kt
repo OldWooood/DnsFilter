@@ -167,6 +167,78 @@ class DnsResponseCacheTest {
     }
 
     @Test
+    fun byteBudgetEvictsLruAndTracksReplacement() {
+        val cache = DnsResponseCache(
+            maxEntries = 10, nowMs = { 0L }, maxBytes = 10, maxEntryBytes = 8
+        )
+        val generation = cache.generation()
+        assertTrue(cache.put("a", ByteArray(4), 60, generation))
+        assertTrue(cache.put("b", ByteArray(4), 60, generation))
+        assertNotNull(cache.get("a"))
+
+        assertTrue(cache.put("c", ByteArray(4), 60, generation))
+        assertNull(cache.get("b"))
+        assertEquals(8, cache.totalBytes())
+
+        assertTrue(cache.put("a", ByteArray(2), 60, generation))
+        assertEquals(6, cache.totalBytes())
+        cache.clear()
+        assertEquals(0, cache.totalBytes())
+    }
+
+    @Test
+    fun oversizedResponseIsRejectedWithoutDisturbingExistingEntries() {
+        val cache = DnsResponseCache(
+            maxEntries = 2, nowMs = { 0L }, maxBytes = 12, maxEntryBytes = 4
+        )
+        val generation = cache.generation()
+        assertTrue(cache.put("small", ByteArray(4), 60, generation))
+        assertFalse(cache.put("large", ByteArray(5), 60, generation))
+        assertEquals(4, cache.totalBytes())
+        assertNotNull(cache.get("small"))
+        assertNull(cache.get("large"))
+    }
+
+    @Test
+    fun clearingOnlyServfailMarkersRetainsPositiveAndNegativeEntries() {
+        val cache = DnsResponseCache(maxEntries = 4, nowMs = { 0L })
+        val generation = cache.generation()
+        assertTrue(cache.put("positive", byteArrayOf(1), 60, generation))
+        assertTrue(cache.putNegative("negative", byteArrayOf(2), 60, generation))
+        cache.putServfail("failure", 10)
+
+        cache.clearServfailMarkers()
+
+        assertFalse(cache.isServfailCached("failure"))
+        assertNotNull(cache.get("positive"))
+        assertNotNull(cache.get("negative"))
+        assertEquals(generation, cache.generation())
+    }
+
+    @Test
+    fun networkGenerationRetainsEntriesButRejectsLateWrites() {
+        val cache = DnsResponseCache(maxEntries = 4, nowMs = { 0L })
+        val oldGeneration = cache.generation()
+        assertTrue(cache.put("cached", byteArrayOf(1), 60, oldGeneration))
+
+        cache.advanceGeneration()
+
+        assertNotNull(cache.get("cached"))
+        assertFalse(cache.put("late-old-network", byteArrayOf(2), 60, oldGeneration))
+        assertTrue(cache.put("new-network", byteArrayOf(3), 60, cache.generation()))
+        assertNull(cache.get("late-old-network"))
+    }
+
+    @Test
+    fun freshServfailMarkersAreAlsoHardBounded() {
+        val cache = DnsResponseCache(maxEntries = 1, nowMs = { 0L })
+        repeat(3_000) { index -> cache.putServfail("fresh-$index", 60) }
+
+        assertFalse(cache.isServfailCached("fresh-0"))
+        assertTrue(cache.isServfailCached("fresh-2999"))
+    }
+
+    @Test
     fun hotNearExpiryEntriesHintPrefetch() {
         var now = 0L
         val cache = DnsResponseCache(maxEntries = 2, nowMs = { now })

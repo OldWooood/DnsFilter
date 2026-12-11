@@ -8,17 +8,17 @@ DnsFilter is an Android application that acts as a local DNS filtering proxy. It
 - **Language**: Kotlin 2.5.0
 - **UI Framework**: Jetpack Compose with Material 3
 - **Build System**: Gradle 9.9.3 with Kotlin DSL
-- **minSdk**: 29, **targetSdk**: 37 (**compileSdk**: 37.1 via `compileSdkMinor = 1`)
+- **minSdk**: 29, **targetSdk**: 37, **compileSdk**: 37.1 (required by Compose 1.13 AAR metadata)
 - **Java/Kotlin toolchain**: 17
 
 ## Technology Stack
 
 | Layer | Technology |
 |-------|-----------|
-| UI | Jetpack Compose (BOM 2024.12.01), Material 3, Navigation Compose |
+| UI | Jetpack Compose (BOM 2026.12.00), Material 3, Navigation Compose |
 | Architecture | MVVM with manual DI (ServiceLocator pattern) |
 | Async | Kotlin Coroutines + Flow |
-| Networking | OkHttp 4.12.0 (blocklist downloads), custom `DatagramSocket` (plain DNS) |
+| Networking | OkHttp 5.5.1 (blocklist downloads), custom `DatagramSocket` (plain DNS) |
 | Persistence | DataStore Preferences (settings), file cache (blocklists: binary only; a corrupt or missing cache falls back to re-download) |
 | Background updates | `AlarmManager` + `BroadcastReceiver` (WorkManager is deprecated in this project) |
 
@@ -38,7 +38,7 @@ app/src/main/java/com/deatrg/dnsfilter/
 │   │   └── StatisticsBuffer.kt         # In-memory stats buffer to reduce disk I/O
 │   ├── remote/
 │   │   ├── DnsQueryExecutor.kt         # L2 cache, UDP racing + TCP fallback, TTL rewriting
-│   │   ├── DnsResponseCache.kt         # 8,192-entry LRU: positive + negative + SERVFAIL + serve-stale + prefetch
+│   │   ├── DnsResponseCache.kt         # 8,192-entry/16 MiB LRU: positive + negative + SERVFAIL + stale + prefetch
 │   │   ├── DnsProtocol.kt              # DNS wire format: parsing, TTL clamp/age/stamp, negative TTL, CNAME scan
 │   │   └── DomainFilter.kt             # Loads blocklists, checks domains, supports AdAway format
 │   ├── repository/
@@ -134,9 +134,9 @@ APKs are output to `app/build/outputs/apk/`. The app has no native code, so the 
 ### Concurrency Control
 - `DnsVpnService` uses a bounded 1024-entry upstream queue and a fixed worker pool. Worker responses funnel through a single writer coroutine fed by a response queue; reader-generated fast-path responses (L2 hits, blocked NXDOMAIN, TC=1, SERVFAIL) are written on the reader thread. Every TUN write shares one short monitor wrapping only the `write` call, so packets never interleave while the hot path skips a coroutine hand-off.
 - Query coalescing lives in exactly one place: `DnsQueryExecutor.inFlightQueries`. Do not add a second coalescing layer in `DnsVpnService`.
-- `DnsVpnService` serializes start/stop through `lifecycleMutex`; the service `scope` is never cancelled, only individual jobs are (fast off→on toggles must keep working).
+- `DnsVpnService` serializes start/stop through `lifecycleMutex`; each run has its own job, executor and TUN state. Stop cancels queued work instead of draining it upstream, waits for the old reader/workers/writer, and closes TUN resources exactly once. The service scope is cancelled only by `onDestroy()`.
 - Matching in-flight L2 misses share one logical lookup; `DnsQueryExecutor` still sends that lookup concurrently to every enabled server.
-- Race legs run on an executor-owned `raceScope`, NOT the caller's structured scope. The first successful answer must return immediately, and a loser blocked in `socket.receive()` would otherwise gate delivery (`coroutineScope`/structured concurrency awaits all children, including cancelled ones — `queryUpstream` no longer wraps the race in it). The race cancels its remaining legs on the way out; they exit at the next cancel-poll slice. Do not cancel `raceScope` in `shutdown()`: the non-cancellable drain still runs queued queries and would hang waiting for legs.
+- Race legs run on an executor-owned `raceScope`, NOT the caller's structured scope. The first successful answer must return immediately, and a loser blocked in `socket.receive()` would otherwise gate delivery (`coroutineScope`/structured concurrency awaits all children, including cancelled ones — `queryUpstream` no longer wraps the race in it). The race cancels its remaining legs on the way out; they exit at the next cancel-poll slice. `shutdown()` permanently cancels this executor's `raceScope`, refreshes and in-flight callers because VPN stop no longer drains queued queries; each new VPN run creates a fresh executor.
 - UDP sockets that lose a race are NOT destroyed: the blocked receive exits at the next cancel-poll slice (50 ms during the first 500 ms, then 200 ms) after the race is lost (or when its own response/deadline arrives) and returns the socket to the pool. Stale datagrams are rejected by DNS question-section matching (`dnsQuestionSectionMatches`); sockets are only closed on send/IO errors, network-generation changes, or shutdown. Do not close pooled sockets on cancellation.
 - Connected UDP sockets pin the route of the network they were connected on. `onDefaultNetworkChanged()` advances `socketGeneration`, drains/clears the idle pools and cached endpoints, and drops wrappers still held by in-flight legs when they are released; prewarm then refills the pools (16 sockets per server).
 - Blocking upstream receives (UDP/TCP + background refreshes) run on a `Dispatchers.IO.limitedParallelism(128)` view (`upstreamIo` in `DnsQueryExecutor`). IO views are elastic, so the bound only sizes the worst-case thread count; keep it above `slowWorkerCount × enabled servers` plus refresh headroom. Blocked receives poll for cancellation on adaptive slices (50 ms for the first 500 ms, then 200 ms) so losing race legs release threads promptly without waking healthy slow queries 20 times per second.
@@ -144,7 +144,7 @@ APKs are output to `app/build/outputs/apk/`. The app has no native code, so the 
 
 ### Upstream Server Addresses
 - Server addresses are parsed by `DnsServer.parseAddress`: `ip`, `ip:port`, bare IPv6, `[ipv6]:port`, or hostname (`:port` optional, default 53). UI validation and the executor use the same parser.
-- `DnsQueryExecutor` caches resolved `ServerEndpoint`s; the cache entry is invalidated on connect/send errors, so hostname-based servers re-resolve after their address changes.
+- `DnsQueryExecutor` caches resolved `ServerEndpoint`s; connect/send errors invalidate both the endpoint and its old socket pool, so hostname-based servers cannot accidentally reuse a previous address. `updateServers()` prunes removed servers.
 
 ### VPN State
 - `VpnStateHolder` (provided by `ServiceLocator`) is the single source of truth for whether the VPN is running. `DnsVpnService` writes it; UI and waiters subscribe to its `StateFlow`. Never poll static flags or reintroduce `runBlocking` on the main thread.
@@ -160,7 +160,7 @@ APKs are output to `app/build/outputs/apk/`. The app has no native code, so the 
 
 ## Testing
 
-Current unit tests cover DNS TTL/NXDOMAIN wire-format behavior and blocklist alarm scheduling, plus blocklist binary-cache decoding, hosts-line parsing, the response cache (incl. serve-stale/prefetch/SERVFAIL markers), packet rewriting/checksums, `StatisticsBuffer` publish throttling, `DnsServersViewModel`/`FilterListsViewModel` delegation (fake repositories), and `DnsQueryExecutor` basics that do not touch the network (cache keys, empty-server failure, shutdown safety). `connectedAndroidTest` exists as a task but there are currently no instrumented tests. If adding tests:
+Current unit tests cover DNS TTL/NXDOMAIN wire-format behavior and blocklist alarm scheduling, plus blocklist binary-cache decoding, hosts-line parsing, the response cache (incl. serve-stale/prefetch/SERVFAIL markers), packet rewriting/checksums, `StatisticsBuffer` publish throttling, `DashboardViewModel` VPN transition orchestration, `DnsServersViewModel`/`FilterListsViewModel` delegation (fake repositories), and `DnsQueryExecutor` loopback UDP/TCP tests (racing, coalescing, EDNS/Question semantics, validation, pooling, deadlines and shutdown), plus DomainFilter/cache pipeline tests. `app/src/androidTest/` contains a Compose smoke test covering all three tabs and the add-DNS-server dialog. CI compiles the instrumentation APK with `assembleDebugAndroidTest`; running it still requires a device/emulator via `connectedDebugAndroidTest`. If adding tests:
 - Unit tests go under `app/src/test/`
 - Instrumented tests go under `app/src/androidTest/`
 - The project uses JUnit 4, Espresso, and Compose UI Test JUnit4.
@@ -180,10 +180,10 @@ The app requires these Android permissions:
 ### ProGuard / R8
 - Release builds are minified and shrink resources (`isMinifyEnabled = true`, `isShrinkResources = true`).
 - `Log.d` and `Log.v` calls are stripped in release builds via ProGuard rules.
-- Key classes (`DnsVpnService`, `ServiceLocator`, domain models) are kept.
+- `DnsFilterApplication`, `DnsVpnService`, and `ServiceLocator` are kept; domain models may be shrunk/renamed.
 
 ### Signing
-Release builds are signed using credentials from `key.properties` (not in repo). If `key.properties` is missing, the release build is unsigned.
+Release builds are signed using credentials from `key.properties` (not in repo). A missing file or any missing required property (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`) fails release task execution with a clear error; unsigned release output is not produced.
 
 ## Important Caveats for Agents
 

@@ -51,9 +51,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -61,6 +64,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.deatrg.dnsfilter.R
 import com.deatrg.dnsfilter.domain.model.FilterList
+import com.deatrg.dnsfilter.domain.model.isValidFilterListHttpUrl
 import com.deatrg.dnsfilter.ui.components.AppPanel
 import com.deatrg.dnsfilter.ui.components.EmptyState
 import com.deatrg.dnsfilter.ui.components.PageHeader
@@ -68,23 +72,45 @@ import com.deatrg.dnsfilter.ui.components.StatusDot
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 @Composable
 fun FilterListsScreen(
     viewModel: FilterListsViewModel = viewModel(factory = FilterListsViewModel.Factory)
 ) {
-    val filterLists by viewModel.filterListsUi.collectAsStateWithLifecycle(initialValue = emptyList())
-    val filterCount by viewModel.filterCount.collectAsStateWithLifecycle(initialValue = 0)
-    val isLoaded by viewModel.isLoaded.collectAsStateWithLifecycle(initialValue = false)
-    val isLoading by viewModel.isLoading.collectAsStateWithLifecycle(initialValue = false)
+    val filterLists by viewModel.filterListsUi.collectAsStateWithLifecycle()
+    val filterCount by viewModel.filterCount.collectAsStateWithLifecycle()
+    val isLoaded by viewModel.isLoaded.collectAsStateWithLifecycle()
+    val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
+    val downloadProgress by viewModel.downloadProgress.collectAsStateWithLifecycle()
     var showAddDialog by rememberSaveable { mutableStateOf(false) }
     // 待删项只存 id（rememberSaveable 安全），对话框通过当前列表反查名称。
     var filterListToDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
     val filterListToDelete = filterLists.firstOrNull { it.filterList.id == filterListToDeleteId }?.filterList
     val snackbarHostState = remember { SnackbarHostState() }
+    val invalidUrlMessage = stringResource(R.string.filter_list_url_invalid)
+    val duplicateMessage = stringResource(R.string.filter_list_error_duplicate)
+    val addSavedWithErrorsMessage = stringResource(R.string.filter_list_error_add_saved_with_errors)
+    val addFailedMessage = stringResource(R.string.filter_list_error_add_failed)
+    val toggleSavedWithErrorsMessage = stringResource(R.string.filter_list_error_toggle_saved_with_errors)
+    val toggleFailedMessage = stringResource(R.string.filter_list_error_toggle_failed)
+    val refreshPartialMessage = stringResource(R.string.filter_list_error_refresh_partial)
+    val refreshFailedMessage = stringResource(R.string.filter_list_error_refresh_failed)
+    val deleteFailedMessage = stringResource(R.string.filter_list_error_delete_failed)
 
     LaunchedEffect(Unit) {
-        viewModel.errors.collect { message ->
+        viewModel.events.collect { event ->
+            val message = when (event) {
+                FilterListUiEvent.InvalidUrl -> invalidUrlMessage
+                FilterListUiEvent.DuplicateUrl -> duplicateMessage
+                FilterListUiEvent.AddSavedWithErrors -> addSavedWithErrorsMessage
+                FilterListUiEvent.AddFailed -> addFailedMessage
+                FilterListUiEvent.ToggleSavedWithErrors -> toggleSavedWithErrorsMessage
+                FilterListUiEvent.ToggleFailed -> toggleFailedMessage
+                FilterListUiEvent.RefreshPartialFailure -> refreshPartialMessage
+                FilterListUiEvent.RefreshFailed -> refreshFailedMessage
+                FilterListUiEvent.DeleteFailed -> deleteFailedMessage
+            }
             snackbarHostState.showSnackbar(message)
         }
     }
@@ -151,7 +177,30 @@ fun FilterListsScreen(
                             }
                         }
                         AnimatedVisibility(isLoading) {
-                            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                            val progress = downloadProgress
+                            val progressDescription = if (progress != null) {
+                                stringResource(
+                                    R.string.filter_list_refresh_progress,
+                                    progress.first,
+                                    progress.second
+                                )
+                            } else {
+                                stringResource(R.string.filter_lists_loading)
+                            }
+                            CircularProgressIndicator(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .semantics {
+                                        contentDescription = progressDescription
+                                        if (progress != null && progress.second > 0) {
+                                            progressBarRangeInfo = ProgressBarRangeInfo(
+                                                current = progress.first.toFloat(),
+                                                range = 0f..progress.second.toFloat()
+                                            )
+                                        }
+                                    },
+                                strokeWidth = 2.dp
+                            )
                         }
                     }
                 }
@@ -181,8 +230,11 @@ fun FilterListsScreen(
         AddFilterListDialog(
             onDismiss = { showAddDialog = false },
             onAdd = { name, url ->
-                viewModel.addFilterList(name.trim(), url.trim())
-                showAddDialog = false
+                viewModel.addFilterList(
+                    name = name,
+                    url = url,
+                    onValidUrl = { showAddDialog = false }
+                )
             }
         )
     }
@@ -220,7 +272,12 @@ private fun FilterListRow(
 ) {
     val filterList = item.filterList
     val locale = LocalConfiguration.current.locales[0]
-    val dateFormat = remember(locale) { SimpleDateFormat("yyyy/MM/dd · HH:mm", locale) }
+    val timeZoneId = TimeZone.getDefault().id
+    val dateFormat = remember(locale, timeZoneId) {
+        SimpleDateFormat("yyyy/MM/dd · HH:mm", locale).apply {
+            timeZone = TimeZone.getTimeZone(timeZoneId)
+        }
+    }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -288,17 +345,22 @@ private fun FilterListRow(
                 IconButton(onClick = onDelete) {
                     Icon(
                         Icons.Outlined.Delete,
-                        contentDescription = stringResource(R.string.filter_list_delete),
+                        contentDescription = stringResource(
+                            R.string.filter_list_delete_named,
+                            filterList.name
+                        ),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
             val switchStateDescription =
                 stringResource(if (filterList.isEnabled) R.string.switch_on else R.string.switch_off)
+            val switchName = stringResource(R.string.filter_list_toggle_named, filterList.name)
             Switch(
                 checked = filterList.isEnabled,
                 onCheckedChange = { onToggle() },
                 modifier = Modifier.semantics {
+                    contentDescription = switchName
                     stateDescription = switchStateDescription
                 }
             )
@@ -313,6 +375,7 @@ private fun AddFilterListDialog(
 ) {
     var name by rememberSaveable { mutableStateOf("") }
     var url by rememberSaveable { mutableStateOf("") }
+    var showUrlError by rememberSaveable { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
 
     AlertDialog(
@@ -331,10 +394,19 @@ private fun AddFilterListDialog(
                 )
                 OutlinedTextField(
                     value = url,
-                    onValueChange = { url = it },
+                    onValueChange = {
+                        url = it
+                        showUrlError = false
+                    },
                     label = { Text(stringResource(R.string.filter_list_url)) },
                     placeholder = { Text(stringResource(R.string.filter_list_url_placeholder)) },
                     singleLine = true,
+                    isError = showUrlError,
+                    supportingText = if (showUrlError) {
+                        { Text(stringResource(R.string.filter_list_url_invalid)) }
+                    } else {
+                        null
+                    },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp)
                 )
@@ -349,7 +421,11 @@ private fun AddFilterListDialog(
             Button(
                 onClick = {
                     focusManager.clearFocus()
-                    onAdd(name, url)
+                    if (isValidFilterListHttpUrl(url)) {
+                        onAdd(name, url)
+                    } else {
+                        showUrlError = true
+                    }
                 },
                 enabled = name.isNotBlank() && url.isNotBlank()
             ) {

@@ -19,8 +19,8 @@ DnsFilter 是 Android 本地 DNS 过滤代理：通过 `VpnService` 分流隧道
 
 ## 3. 技术栈（与构建脚本一致）
 
-- Kotlin 2.5.0 / Java 17，Gradle 9.9.3 + AGP 9.2.0，minSdk 29，targetSdk 37（compileSdk 37.1）
-- Jetpack Compose + Material 3（BOM 2026.12.00），Navigation Compose，3 个标签页：
+- Kotlin 2.5.0 / Java 17，Gradle 9.9.3 + AGP 9.5.3，minSdk 29，targetSdk 37（compileSdk 37.1）
+- Jetpack Compose + Material 3（BOM 2026.12.00 / Compose 1.13，要求 compileSdk 37.1），Navigation Compose，3 个标签页：
   Dashboard / DNS Servers / Filters（无 Logs/Settings 页）
 - 架构：MVVM + 手动 DI（`ServiceLocator`，不用 Hilt）
 - 网络：OkHttp（仅 blocklist 下载，支持 ETag/Last-Modified 条件请求与 304 快路径）+
@@ -32,11 +32,11 @@ DnsFilter 是 Android 本地 DNS 过滤代理：通过 `VpnService` 分流隧道
 ## 4. 核心行为不变量
 
 1. **拦截优先于缓存**：域名命中 blocklist 直接回带 24 小时 SOA 的 NXDOMAIN。
-2. **两级缓存**：Android Resolver 为 L1；应用内 L2 为 8192 条目 LRU，含正缓存、
+2. **两级缓存**：Android Resolver 为 L1；应用内 L2 为 8192 条目 / 16 MiB LRU，含正缓存、
    RFC 2308 负缓存与 RFC 9520 SERVFAIL 标记，命中返回已老化的剩余 TTL；
    过期条目可在 3 天窗口内 serve-stale（RFC 8767，30 秒戳）并后台刷新，
    热点近过期条目触发预取。
-3. **并发合并 + 竞速**：相同在途查询合并为一次逻辑查询；该查询同时发往所有启用的
+3. **并发合并 + 竞速**：相同普通在途查询合并为一次逻辑查询（EDNS/CD 请求不共享），该查询同时发往所有启用的
    上游取首个可用应答。快速 SERVFAIL 先扣住 500ms 等待更健康的服务器；
    单服务器失败不影响其余服务器。TC=1 或填满 4096 字节接收缓冲的应答改走 TCP。
 4. **TTL 改写**：正应答按 qtype 限制 TTL（A/AAAA 1–6 小时，其余 10 分钟–2 小时）后
@@ -50,21 +50,23 @@ DnsFilter 是 Android 本地 DNS 过滤代理：通过 `VpnService` 分流隧道
 8. **统计口径**：计数为进程内、重启清零；"总数"指 VPN 已处理的请求数（走 L2/被拦截
    的不实际上游），不是实际上游包数；Android Resolver 命中（不到 VPN）的也不计数。
 
-## 5. 界面
+## 5. 界面与可访问性
 
 - Dashboard：VPN 开关、运行状态、规则数、统计（总数/已拦截/拦截率/平均响应时间）
 - DNS Servers：增删、启停、恢复默认；地址统一由 `DnsServer.parseAddress` 解析
   （`ip`、`ip:port`、裸 IPv6、`[ipv6]:port`、主机名，端口缺省 53）
 - Filters：增删、启停、手动刷新、查看各列表最后更新时间
 - 主题：自定义 Material 3 配色（绿色系），跟随系统深色模式
+- 可访问性：服务器删除/开关关联名称，下载与拦截率进度有语义描述，导航图标不重复朗读标签
 
 ## 6. 构建与发版
 
 ```bash
 ./gradlew assembleDebug     # 调试包
-./gradlew assembleRelease   # 发布包（需 key.properties 签名，缺失则未签名）
+./gradlew assembleRelease   # 发布包（需完整 key.properties，缺失则构建失败）
 ./gradlew testDebugUnitTest # JVM 单测
 ./gradlew lintDebug         # lint（须保持通过）
+./gradlew assembleDebugAndroidTest # 编译 Compose 设备测试（CI 不伪称已运行设备测试）
 ```
 
 应用不含原生代码，构建只输出单个 universal APK 到 `app/build/outputs/apk/`。

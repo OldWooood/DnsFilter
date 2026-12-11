@@ -1,9 +1,7 @@
 package com.deatrg.dnsfilter.data.remote
 
-import android.os.SystemClock
 import com.deatrg.dnsfilter.AppLog
 import com.deatrg.dnsfilter.domain.model.DnsServer
-
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -17,6 +15,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
 import java.io.InputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -25,94 +24,82 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 class DnsQueryExecutor(
     private val socketProtector: ((DatagramSocket) -> Unit)? = null,
-    private val tcpSocketProtector: ((Socket) -> Unit)? = null
+    private val tcpSocketProtector: ((Socket) -> Unit)? = null,
+    private val monotonicClock: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val addressResolver: (String) -> InetAddress = InetAddress::getByName,
+    private val resolutionExecutor: ExecutorService = sharedResolutionExecutor,
+    cacheMaxEntries: Int = DNS_RESPONSE_CACHE_SIZE,
+    cacheMaxBytes: Int = DNS_RESPONSE_CACHE_MAX_BYTES
 ) {
-
     companion object {
         private const val TAG = "DnsQueryExecutor"
-        // 8192 entries: a phone can touch several thousand distinct names per
-        // day (apps, ads, CDNs); the extra headroom keeps LRU eviction from
-        // turning repeated names into upstream round-trips.
         private const val DNS_RESPONSE_CACHE_SIZE = 8192
-        // 4096: covers any answer the client could have advertised via EDNS;
-        // anything filling it completely is treated as suspect-truncated and
-        // retried over TCP (the kernel truncates oversized datagrams silently).
+        private const val DNS_RESPONSE_CACHE_MAX_BYTES = 16 * 1024 * 1024
+        /** Larger TCP answers are delivered once but cannot be delivered from L2 within the TUN MTU. */
+        // IPv4 options/IPv6 + UDP headers must still fit the 8000-byte client TUN packet.
+        private const val MAX_CACHEABLE_RESPONSE_BYTES = 7_900
         private const val DNS_RESPONSE_BUFFER_SIZE = 4096
         private const val UDP_SOCKET_POOL_SIZE = 64
-        // 16 per server covers a typical cold-cache burst (two enabled servers
-        // x 16 = 32 concurrent sends) so workers rarely pay create + protect()
-        // on the query path.
         private const val PREWARM_SOCKETS_PER_SERVER = 16
         private val STALE_WINDOW_MS = STALE_DNS_MAX_WINDOW_SECONDS * 1000L
         private const val PREFETCH_GUARD_MS = 30_000L
-        /** Bound the per-domain refresh guard map; entries older than the guard are prunable. */
         private const val MAX_REFRESH_GUARD_ENTRIES = 8192
-        /** Default per-server upstream timeout for foreground queries and prefetch refreshes. */
         const val DEFAULT_QUERY_TIMEOUT_MS = 3000L
-        // Blocked upstream receives park a thread each (workers x servers in
-        // flight). IO views are elastic (they may exceed the shared 64-thread
-        // default view on demand), so this bound sizes the worst-case thread
-        // count: keep it above slowWorkerCount × enabled servers plus headroom
-        // for refresh/prefetch races (32 × 3 = 96, +32 headroom).
         private const val UPSTREAM_IO_PARALLELISM = 128
-        /**
-         * Fast cancel-poll slice right after dispatch: races usually resolve
-         * inside [CANCEL_FAST_POLL_WINDOW_MS], so losing legs release their
-         * sockets promptly.
-         */
         private const val CANCEL_CHECK_INTERVAL_MS = 50L
-        /**
-         * Idle slice after [CANCEL_FAST_POLL_WINDOW_MS]: a healthy leg waiting
-         * for a slow upstream must not wake up (and construct a
-         * SocketTimeoutException) 20x/s. A leg that loses the race later still
-         * exits within this slice.
-         */
         private const val IDLE_CHECK_INTERVAL_MS = 200L
-        /** How long a leg polls at [CANCEL_CHECK_INTERVAL_MS] before backing off. */
         private const val CANCEL_FAST_POLL_WINDOW_MS = 500L
-        /**
-         * After one upstream returns SERVFAIL, keep the race open briefly for a
-         * healthier server. Returning the first SERVFAIL immediately would
-         * discard an answer that is only a few ms slower, and the client would
-         * retry the whole lookup seconds later.
-         */
         private const val SERVFAIL_RACE_GRACE_MS = 500L
 
-        /** [serveCachedResponseForClient] result: no fresh or stale cache entry (miss). */
         const val CACHED_SERVE_MISS = -1
-        /** [serveCachedResponseForClient] result: cached payload exceeds destCapacity. */
         const val CACHED_SERVE_OVERFLOW = -2
 
         @OptIn(ExperimentalCoroutinesApi::class)
         private val upstreamIo = Dispatchers.IO.limitedParallelism(UPSTREAM_IO_PARALLELISM)
+
+        /** Blocking InetAddress calls are isolated here; late resolutions never create sockets. */
+        private val sharedResolutionExecutor: ExecutorService = Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "DnsFilter-host-resolution").apply { isDaemon = true }
+        }
     }
 
-    // Each server reuses a small UDP socket pool to avoid repeated create/protect cost.
-    // [generation] pins a socket to the network it was connected on: after a
-    // default-network change the pools are rebuilt and old wrappers are closed
-    // instead of being parked in the new pool with a stale route.
+    private data class ServerEndpoint(val address: InetAddress, val port: Int)
+
+    /** A pool is immutable in identity: server, resolved endpoint and network generation. */
+    private class UdpSocketPool(
+        val serverAddress: String,
+        val endpoint: ServerEndpoint,
+        val generation: Long
+    ) {
+        val sockets = ArrayBlockingQueue<ReusableUdpSocket>(UDP_SOCKET_POOL_SIZE)
+        @Volatile
+        var closed = false
+    }
+
     private class ReusableUdpSocket(
         val socket: DatagramSocket,
-        val generation: Long,
+        val pool: UdpSocketPool,
         val responseBuffer: ByteArray = ByteArray(DNS_RESPONSE_BUFFER_SIZE)
     ) {
+        val serverAddress: String get() = pool.serverAddress
+        val endpoint: ServerEndpoint get() = pool.endpoint
+        val generation: Long get() = pool.generation
         val requestPacket: DatagramPacket = DatagramPacket(ByteArray(0), 0)
         val responsePacket: DatagramPacket = DatagramPacket(responseBuffer, responseBuffer.size)
 
         @Volatile
         var isValid = true
     }
-
-    private class UdpSocketPool {
-        val sockets = ArrayBlockingQueue<ReusableUdpSocket>(UDP_SOCKET_POOL_SIZE)
-    }
-
-    /** 解析后的上游端点：地址 + 端口（支持 `ip:port` / `[ipv6]:port` / hostname）。 */
-    private data class ServerEndpoint(val address: InetAddress, val port: Int)
 
     private data class ServerQueryOutcome(
         val server: DnsServer,
@@ -125,61 +112,46 @@ class DnsQueryExecutor(
         val domain: String,
         val servers: List<DnsServer>,
         val query: ByteArray,
-        val queryOffset: Int,
-        val queryLength: Int,
         val qtype: Int,
         val timeoutMs: Long,
         val cnameCheck: ((String) -> Boolean)?
     )
 
-    private val udpSocketPools = ConcurrentHashMap<String, UdpSocketPool>()
+    private val poolLock = Any()
+    private val udpSocketPools = HashMap<String, UdpSocketPool>()
     @Volatile
     private var socketGeneration = 0L
     @Volatile
     private var isShutdown = false
     private val serverEndpoints = ConcurrentHashMap<String, ServerEndpoint>()
     private val inFlightQueries = ConcurrentHashMap<String, CompletableDeferred<DnsQueryResult>>()
-    private val responseCache = DnsResponseCache(DNS_RESPONSE_CACHE_SIZE, ::monotonicNowMs)
+    private val activeCallers = ConcurrentHashMap.newKeySet<Job>()
+    private val responseCache = DnsResponseCache(
+        maxEntries = cacheMaxEntries,
+        nowMs = monotonicClock,
+        maxBytes = cacheMaxBytes,
+        maxEntryBytes = MAX_CACHEABLE_RESPONSE_BYTES
+    )
     private val refreshScope = CoroutineScope(upstreamIo + SupervisorJob())
-    // 竞速腿的宿主：必须与调用方的结构化作用域解耦——输家阻塞在 socket 读里时，
-    // coroutineScope 会等它完成才返回，导致首个成功响应被最慢的腿拖住。
-    // 调用方在 finally 主动 cancel 自己的腿；腿在下一个轮询切片退出并归还 socket。
+    // Race legs deliberately do not belong to a caller's structured scope: a winner
+    // must return without waiting for a loser parked in native socket receive.
     private val raceScope = CoroutineScope(upstreamIo + SupervisorJob())
     private val lastRefreshMs = ConcurrentHashMap<String, Long>()
     private val refreshGuardLock = Any()
 
-    private fun monotonicNowMs(): Long = SystemClock.elapsedRealtime()
+    private fun monotonicNowMs(): Long = monotonicClock()
+
+    fun cacheKeyFor(domain: String, qtype: Int, qclass: Int): String = "$domain:$qtype:$qclass"
+
+    /** Clear admission rule for both the reader fast path and worker-side coalescing. */
+    fun isRequestCacheEligible(query: ByteArray, queryOffset: Int, queryLength: Int): Boolean =
+        isDnsRequestCacheEligible(query, queryOffset, queryLength)
 
     /**
-     * Cache/in-flight key. The reader thread computes it once per packet and
-     * passes it down as [cacheKeyHint] so the key string and the L2 lookup are
-     * not built twice on the hot path.
-     */
-    fun cacheKeyFor(domain: String, qtype: Int, qclass: Int): String {
-        // domain is already lowercased by parseDnsQueryFromPacket
-        return "$domain:$qtype:$qclass"
-    }
-
-    /**
-     * Reader-thread L2 fast path for FRESH and RFC 8767 STALE entries: copies
-     * the cached response into [dest] at [destOffset] — normally the client
-     * packet buffer, right where its DNS message lives — so serving a hit costs
-     * ONE copy. TTLs are aged and the client's transaction ID / RD bit restored
-     * in place. A hot near-expiry entry triggers Unbound-style prefetch, and a
-     * stale entry triggers a background refresh (both evaluated in the same
-     * cache-lock acquisition and before [dest] is overwritten since dest may be
-     * the query itself). Stale answers are stamped to a 30s TTL; negative
-     * stale answers also stamp the SOA MINIMUM so RFC 2308 downstream caching
-     * still honors that window.
-     *
-     * @return the DNS payload length written into [dest], [CACHED_SERVE_MISS]
-     *   when there is no fresh or stale entry, or [CACHED_SERVE_OVERFLOW] when
-     *   the cached payload does not fit [destCapacity] ([dest] left untouched;
-     *   the caller answers TC=1).
-     *
-     * 前置条件由调用方保证并以 require 快速判定：
-     * query/reference 窗口至少 3 字节（读 TXID/RD），dest 窗口足以容纳 destCapacity；
-     * 当前唯一调用方 processPacket 已保证 length >= dnsStart + 12。
+     * Reader-thread fresh/stale L2 fast path. Non-plain queries always miss.
+     * The complete original Question (including 0x20 casing) is restored, not
+     * merely TXID/RD. The normal path still performs one payload copy into the
+     * client packet plus a small snapshot of its original plain query.
      */
     fun serveCachedResponseForClient(
         key: String,
@@ -200,24 +172,22 @@ class DnsQueryExecutor(
         require(destOffset in 0..dest.size && destCapacity in 0..(dest.size - destOffset)) {
             "dest window too small: offset=$destOffset capacity=$destCapacity size=${dest.size}"
         }
+        if (isShutdown || !isRequestCacheEligible(query, queryOffset, queryLength)) return CACHED_SERVE_MISS
         val cached = responseCache.getOrStale(key, STALE_WINDOW_MS) ?: return CACHED_SERVE_MISS
         val payload = cached.response
+        val originalQuery = query.copyOfRange(queryOffset, queryOffset + queryLength)
 
-        // Prefetch or stale refresh BEFORE the overflow exit: the old reader path
-        // prefetched on every hit regardless of answer size, and the refresh
-        // snapshot-copies the request bytes synchronously before any possible dest overwrite.
         if (cached.stale || cached.prefetch) {
             AppLog.d(TAG) { "DNS background refresh (stale=${cached.stale}): domain=$domain qtype=$qtype" }
-            refreshInBackground(key, domain, servers, query, queryOffset, queryLength,
-                qtype, DEFAULT_QUERY_TIMEOUT_MS, cnameBlocklistCheck)
+            refreshInBackground(
+                key, domain, servers, originalQuery, 0, originalQuery.size,
+                qtype, DEFAULT_QUERY_TIMEOUT_MS, cnameBlocklistCheck
+            )
         }
-
         if (payload.size > destCapacity) return CACHED_SERVE_OVERFLOW
-
-        // Save the client header fields first: dest === query on the reader path.
-        val transactionId0 = query[queryOffset]
-        val transactionId1 = query[queryOffset + 1]
-        val recursionDesired = query[queryOffset + 2].toInt() and 0x01
+        if (!canPatchDnsResponseForClient(payload, 0, payload.size, originalQuery, 0, originalQuery.size)) {
+            return CACHED_SERVE_MISS
+        }
 
         payload.copyInto(dest, destinationOffset = destOffset)
         if (cached.kind == DnsResponseCache.EntryKind.NEGATIVE) {
@@ -227,16 +197,12 @@ class DnsQueryExecutor(
         }
         if (cached.stale) {
             stampStaleTtlsInPlace(
-                dest,
-                STALE_DNS_TTL_SECONDS,
-                destOffset,
-                payload.size,
+                dest, STALE_DNS_TTL_SECONDS, destOffset, payload.size,
                 stampSoaMinimum = cached.kind == DnsResponseCache.EntryKind.NEGATIVE
             )
         }
-        dest[destOffset] = transactionId0
-        dest[destOffset + 1] = transactionId1
-        dest[destOffset + 2] = ((dest[destOffset + 2].toInt() and 0xFE) or recursionDesired).toByte()
+        // The layout was proved before overwriting dest (which is normally query).
+        patchDnsResponseForClient(dest, destOffset, payload.size, originalQuery, 0, originalQuery.size)
         return payload.size
     }
 
@@ -254,114 +220,91 @@ class DnsQueryExecutor(
         cnameBlocklistCheck: ((String) -> Boolean)? = null
     ): DnsQueryResult {
         val requestStart = monotonicNowMs()
-        val queryKey = cacheKeyHint ?: cacheKeyFor(domain, qtype, qclass)
+        if (isShutdown) return failure("Executor is shut down", requestStart)
+        val shareable = isRequestCacheEligible(query, queryOffset, queryLength)
+        val queryKey = if (shareable) cacheKeyHint ?: cacheKeyFor(domain, qtype, qclass) else ""
         val activeServers = servers
 
-        if (!skipCacheLookup) {
-            val hit = responseCache.get(queryKey)
-            if (hit != null) {
-                AppLog.d(TAG) { "DNS L2 cache hit: domain=$domain qtype=$qtype" }
-                // Unbound-style prefetch for hot near-expiry entries; the hint
-                // came back inside the same cache-lock acquisition as the hit.
+        if (shareable && !skipCacheLookup) {
+            responseCache.get(queryKey)?.let { hit ->
                 if (hit.prefetch) {
-                    refreshInBackground(queryKey, domain, activeServers, query, queryOffset,
-                        queryLength, qtype, timeoutMs, cnameBlocklistCheck)
+                    refreshInBackground(
+                        queryKey, domain, activeServers, query, queryOffset, queryLength,
+                        qtype, timeoutMs, cnameBlocklistCheck
+                    )
                 }
-                val response = patchResponseForClient(hit.response, query, queryOffset)
-                if (hit.kind == DnsResponseCache.EntryKind.NEGATIVE) {
-                    ageNegativeDnsTtlsInPlace(response, hit.ageSeconds)
-                } else {
-                    agePositiveDnsTtlsInPlace(response, hit.ageSeconds)
+                patchResponseForClient(hit.response, query, queryOffset, queryLength)?.let { response ->
+                    if (hit.kind == DnsResponseCache.EntryKind.NEGATIVE) {
+                        ageNegativeDnsTtlsInPlace(response, hit.ageSeconds)
+                    } else {
+                        agePositiveDnsTtlsInPlace(response, hit.ageSeconds)
+                    }
+                    AppLog.d(TAG) { "DNS L2 cache hit: domain=$domain qtype=$qtype" }
+                    return DnsQueryResult(true, response, 0, null, fromCache = true)
                 }
-                return DnsQueryResult(
-                    success = true,
-                    responseBytes = response,
-                    responseTime = 0,
-                    error = null,
-                    fromCache = true
-                )
             }
         }
 
-        // Serve stale (RFC 8767) while a background refresh runs: hides
-        // network transitions and upstream blips instead of stalling the client.
-        responseCache.getStale(queryKey, STALE_WINDOW_MS)?.let { hit ->
-            AppLog.d(TAG) { "DNS stale hit: domain=$domain qtype=$qtype" }
-            refreshInBackground(queryKey, domain, activeServers, query, queryOffset, queryLength,
-                qtype, timeoutMs, cnameBlocklistCheck)
-            // Single copy: patch TXID/RD while copying hit.response, then age and
-            // stamp stale TTLs in place on that copy.
-            val response = patchResponseForClient(hit.response, query, queryOffset)
-            if (hit.kind == DnsResponseCache.EntryKind.NEGATIVE) {
-                ageNegativeDnsTtlsInPlace(response, hit.ageSeconds)
-            } else {
-                agePositiveDnsTtlsInPlace(response, hit.ageSeconds)
+        if (shareable) {
+            responseCache.getStale(queryKey, STALE_WINDOW_MS)?.let { hit ->
+                patchResponseForClient(hit.response, query, queryOffset, queryLength)?.let { response ->
+                    refreshInBackground(
+                        queryKey, domain, activeServers, query, queryOffset, queryLength,
+                        qtype, timeoutMs, cnameBlocklistCheck
+                    )
+                    if (hit.kind == DnsResponseCache.EntryKind.NEGATIVE) {
+                        ageNegativeDnsTtlsInPlace(response, hit.ageSeconds)
+                    } else {
+                        agePositiveDnsTtlsInPlace(response, hit.ageSeconds)
+                    }
+                    stampStaleTtlsInPlace(
+                        response,
+                        stampSoaMinimum = hit.kind == DnsResponseCache.EntryKind.NEGATIVE
+                    )
+                    return DnsQueryResult(
+                        true, response, monotonicNowMs() - requestStart, null,
+                        fromCache = true, stale = true
+                    )
+                }
             }
-            stampStaleTtlsInPlace(
-                response,
-                stampSoaMinimum = hit.kind == DnsResponseCache.EntryKind.NEGATIVE
-            )
-            return DnsQueryResult(
-                success = true,
-                responseBytes = response,
-                responseTime = monotonicNowMs() - requestStart,
-                error = null,
-                fromCache = true,
-                stale = true
-            )
-        }
-
-        // Recent upstream failure (RFC 9520): fail fast instead of hammering.
-        if (responseCache.isServfailCached(queryKey)) {
-            return DnsQueryResult(
-                success = false,
-                responseBytes = null,
-                responseTime = 0,
-                error = "Recent upstream failure (cached)"
-            )
+            if (responseCache.isServfailCached(queryKey)) {
+                return DnsQueryResult(false, null, 0, "Recent upstream failure (cached)")
+            }
         }
 
         if (activeServers.isEmpty()) {
-            return DnsQueryResult(
-                success = false,
-                responseBytes = null,
-                responseTime = 0,
-                error = "No DNS servers configured"
-            )
+            return DnsQueryResult(false, null, 0, "No DNS servers configured")
+        }
+        if (!shareable) {
+            return runTrackedQuery {
+                queryUpstream(
+                    queryKey = "", domain = domain, servers = activeServers,
+                    query = query, queryOffset = queryOffset, queryLength = queryLength,
+                    qtype = qtype, timeoutMs = timeoutMs, cacheResults = false,
+                    cnameBlocklistCheck = cnameBlocklistCheck
+                ).forClient(query, queryOffset, queryLength, monotonicNowMs() - requestStart, false)
+            }
         }
 
         val newQuery = CompletableDeferred<DnsQueryResult>()
-
         val runningQuery = inFlightQueries.putIfAbsent(queryKey, newQuery)
         if (runningQuery != null) {
             AppLog.d(TAG) { "DNS in-flight hit: domain=$domain qtype=$qtype" }
             return runningQuery.await().forClient(
-                query = query,
-                queryOffset = queryOffset,
-                responseTime = monotonicNowMs() - requestStart,
-                patchResponse = true
+                query, queryOffset, queryLength, monotonicNowMs() - requestStart, true
             )
         }
 
-        try {
-            val upstreamResult = queryUpstream(
-                queryKey = queryKey,
-                domain = domain,
-                servers = activeServers,
-                query = query,
-                queryOffset = queryOffset,
-                queryLength = queryLength,
-                qtype = qtype,
-                timeoutMs = timeoutMs,
-                cnameBlocklistCheck = cnameBlocklistCheck
-            )
+        return try {
+            val upstreamResult = runTrackedQuery {
+                queryUpstream(
+                    queryKey, domain, activeServers, query, queryOffset, queryLength,
+                    qtype, timeoutMs, cacheResults = true,
+                    cnameBlocklistCheck = cnameBlocklistCheck
+                )
+            }
             newQuery.complete(upstreamResult)
-            return upstreamResult.forClient(
-                query = query,
-                queryOffset = queryOffset,
-                responseTime = monotonicNowMs() - requestStart,
-                patchResponse = false
-            )
+            upstreamResult.forClient(query, queryOffset, queryLength, monotonicNowMs() - requestStart, false)
         } catch (e: Throwable) {
             newQuery.completeExceptionally(e)
             throw e
@@ -369,6 +312,20 @@ class DnsQueryExecutor(
             inFlightQueries.remove(queryKey, newQuery)
         }
     }
+
+    private suspend fun <T> runTrackedQuery(block: suspend () -> T): T {
+        val job = currentCoroutineContext()[Job]
+        if (job != null) activeCallers.add(job)
+        return try {
+            block()
+        } finally {
+            if (job != null) activeCallers.remove(job)
+        }
+    }
+
+    private fun failure(error: String, startMs: Long = monotonicNowMs()) = DnsQueryResult(
+        false, null, (monotonicNowMs() - startMs).coerceAtLeast(0), error
+    )
 
     private fun refreshInBackground(
         queryKey: String,
@@ -381,65 +338,48 @@ class DnsQueryExecutor(
         timeoutMs: Long,
         cnameBlocklistCheck: ((String) -> Boolean)?
     ) {
-        if (servers.isEmpty()) return
-        if (inFlightQueries.containsKey(queryKey)) return
-        // Atomic check-and-set: two concurrent stale/prefetch hits must not
-        // both pass the guard window and launch duplicate refreshes.
+        if (isShutdown || servers.isEmpty() || inFlightQueries.containsKey(queryKey)) return
         val now = monotonicNowMs()
         synchronized(refreshGuardLock) {
             if (now - (lastRefreshMs[queryKey] ?: 0L) < PREFETCH_GUARD_MS) return
             lastRefreshMs[queryKey] = now
             if (lastRefreshMs.size > MAX_REFRESH_GUARD_ENTRIES) {
-                // Long uptime with many stale hits: drop expired guard rows so
-                // the map tracks recent refreshes instead of every domain ever seen.
-                lastRefreshMs.entries.removeIf { (_, timestamp) ->
-                    now - timestamp >= PREFETCH_GUARD_MS
-                }
+                lastRefreshMs.entries.removeIf { (_, timestamp) -> now - timestamp >= PREFETCH_GUARD_MS }
             }
         }
-        // The caller's packet buffer is recycled; copy the DNS question for the refresh.
         val bytes = query.copyOfRange(queryOffset, queryOffset + queryLength)
-        val request = RefreshRequest(queryKey, domain, servers, bytes, 0, bytes.size,
-            qtype, timeoutMs, cnameBlocklistCheck)
+        val request = RefreshRequest(queryKey, domain, servers, bytes, qtype, timeoutMs, cnameBlocklistCheck)
         refreshScope.launch {
             try {
                 queryUpstream(
-                    queryKey = request.key,
-                    domain = request.domain,
-                    servers = request.servers,
-                    query = request.query,
-                    queryOffset = request.queryOffset,
-                    queryLength = request.queryLength,
-                    qtype = request.qtype,
-                    timeoutMs = request.timeoutMs,
+                    request.key, request.domain, request.servers, request.query, 0, request.query.size,
+                    request.qtype, request.timeoutMs, cacheResults = true,
                     cnameBlocklistCheck = request.cnameCheck
                 )
+            } catch (_: CancellationException) {
             } catch (_: Exception) {
             }
         }
     }
 
-    /**
-     * Warms one connected socket per server so the first real queries skip the
-     * create + protect() cost. Best-effort; safe to call on every VPN start and
-     * every default-network change.
-     */
+    /** Best-effort warmup; stale resolutions/sockets are prevented from entering a new pool. */
     suspend fun prewarm(servers: List<DnsServer>, perServer: Int = PREWARM_SOCKETS_PER_SERVER) =
-        withContext(Dispatchers.IO) {
-            // 停机后清空的池不要被迟到的预热重新填上。
+        withContext(upstreamIo) {
             if (isShutdown) return@withContext
             servers.distinctBy { it.address }.forEach { server ->
                 try {
-                    val endpoint = resolveServerEndpoint(server.address)
-                    val pool = udpSocketPools.getOrPut(server.address) { UdpSocketPool() }
+                    val job = currentCoroutineContext()[Job]
+                    val endpoint = resolveServerEndpoint(
+                        server.address, saturatingAdd(monotonicNowMs(), DEFAULT_QUERY_TIMEOUT_MS), job
+                    )
+                    val pool = poolFor(server.address, endpoint)
                     repeat((perServer - pool.sockets.size).coerceAtLeast(0)) {
-                        val wrapper = createUdpSocket(endpoint)
-                        // A network change may have reset the pools while we were
-                        // creating this socket; never park a stale-route socket.
-                        if (wrapper.generation != socketGeneration || !pool.sockets.offer(wrapper)) {
-                            closeUdpSocket(wrapper)
-                        }
+                        if (isShutdown || pool.closed) return@repeat
+                        val wrapper = createUdpSocket(pool)
+                        offerUdpSocket(wrapper)
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     AppLog.w(TAG) { "Prewarm failed for ${server.address}: ${e.message}" }
                 }
@@ -455,43 +395,33 @@ class DnsQueryExecutor(
         queryLength: Int,
         qtype: Int,
         timeoutMs: Long,
+        cacheResults: Boolean,
         cnameBlocklistCheck: ((String) -> Boolean)? = null
     ): DnsQueryResult {
+        if (isShutdown) return failure("Executor is shut down")
         val cacheGeneration = responseCache.generation()
-        val outcomes = Channel<ServerQueryOutcome>(capacity = servers.size)
-
-        // 竞速腿跑在 executor 自己的 raceScope 上，而不是调用方的结构化作用域：
-        // 输家阻塞在 socket.receive 时，coroutineScope 必须等它完成才肯返回，
-        // 会把"首个成功响应"拖到输家超时/迟到为止。这里 finally 主动取消腿，
-        // 腿在下一次取消轮询切片（前 500ms 内 ≤50ms，之后 ≤200ms）退出并归还 socket。
+        // A plain request can still receive an unsolicited OPT from a broken/upstream
+        // server. Serve it once, but never publish that option-bearing payload to L2.
+        val canStoreResponse = cacheResults
+        val deadlineMs = saturatingAdd(monotonicNowMs(), timeoutMs.coerceAtLeast(1L))
+        val outcomes = Channel<ServerQueryOutcome>(capacity = servers.size.coerceAtLeast(1))
         val legs = servers.map { server ->
             raceScope.launch {
                 val startTime = monotonicNowMs()
-                // 直接跑在 raceScope(upstreamIo) 上：queryPlainDns/queryTcpDns 是阻塞
-                // 实现，不再各自 withContext(upstreamIo) 多一次调度；腿自身的 Job
-                // 就是阻塞 receive 轮询的取消信号。
                 val legJob = currentCoroutineContext()[Job]
-                // 单个服务器失败（地址非法/无法解析/连接错误）转成该服务器的失败结果，
-                // 不炸掉整个竞速，让其余服务器继续参与。
                 val result = try {
                     val udpResult = queryPlainDns(
-                        query, queryOffset, queryLength, server.address, timeoutMs, legJob
+                        query, queryOffset, queryLength, server.address, deadlineMs, legJob
                     )
                     if (udpResult.success && udpResult.responseBytes != null &&
                         (isTruncatedResponse(udpResult.responseBytes) || udpResult.udpBufferSaturated)
                     ) {
-                        // UDP truncated (TC=1, RFC 7766) or receive buffer completely
-                        // filled (kernel truncates oversized datagrams silently):
-                        // retry the same server over TCP.
                         val tcpResult = queryTcpDns(
-                            query, queryOffset, queryLength, server.address,
-                            DNS_TCP_TIMEOUT_MS.toLong(), legJob
+                            query, queryOffset, queryLength, server.address, deadlineMs, legJob
                         )
                         if (tcpResult.success) tcpResult
                         else DnsQueryResult(false, null, 0, "Truncated, TCP fallback failed")
-                    } else {
-                        udpResult
-                    }
+                    } else udpResult
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -503,327 +433,244 @@ class DnsQueryExecutor(
 
         try {
             var firstError: String? = null
-            // SERVFAIL 不是可用答案：先扣住，给其他服务器一个短暂的窗口。
-            // 否则一台快速失败的服务器会击败只慢几毫秒的健康服务器，客户端
-            // 只能整轮重试（通常以秒计）。窗口结束仍无好答案才回退它。
             var servfailFallback: ServerQueryOutcome? = null
             var servfailGraceDeadlineMs: Long? = null
             var pending = legs.size
             while (pending > 0) {
-                val receiveTimeoutMs = servfailGraceDeadlineMs?.let {
-                    (it - monotonicNowMs()).coerceAtLeast(0L)
-                }
-                val outcome = if (receiveTimeoutMs != null) {
-                    withTimeoutOrNull(receiveTimeoutMs) { outcomes.receive() } ?: break
-                } else {
-                    outcomes.receive()
-                }
+                val now = monotonicNowMs()
+                val overallRemaining = deadlineMs - now
+                if (overallRemaining <= 0L || isShutdown) break
+                val waitMs = servfailGraceDeadlineMs?.let {
+                    minOf(overallRemaining, (it - now).coerceAtLeast(0L))
+                } ?: overallRemaining
+                if (waitMs <= 0L) break
+                val outcome = withTimeoutOrNull(waitMs) { outcomes.receive() } ?: break
                 pending--
                 val responseBytes = outcome.result.responseBytes
-
                 if (!outcome.result.success || responseBytes == null) {
-                    if (firstError == null) {
-                        firstError = outcome.result.error
-                    }
+                    if (firstError == null) firstError = outcome.result.error
                     continue
                 }
-
-                val rcode = dnsResponseRcode(responseBytes)
-                val answerCount = dnsResponseAnswerCount(responseBytes)
-                if (rcode == null || answerCount == null) {
+                // Complete validation happens before CNAME parsing or any TTL mutation.
+                if (!validateDnsMessageStructure(responseBytes)) {
                     if (firstError == null) firstError = "Malformed DNS response"
                     continue
                 }
+                val rcode = dnsResponseRcode(responseBytes)!!
+                val answerCount = dnsResponseAnswerCount(responseBytes)!!
+                if (answerCount > 0 && (rcode == DNS_RCODE_NOERROR || rcode == 3) &&
+                    cnameBlocklistCheck != null &&
+                    anyCnameTargetMatches(responseBytes, predicate = cnameBlocklistCheck)
+                ) {
+                    AppLog.d(TAG) { "DNS CNAME-cloaked block: domain=$domain qtype=$qtype" }
+                    return DnsQueryResult(
+                        true, responseBytes, outcome.elapsedMs, null, blocked = true
+                    )
+                }
                 when {
-                    rcode == 0 && answerCount > 0 -> {
-                        if (cnameBlocklistCheck != null &&
-                            anyCnameTargetMatches(responseBytes, predicate = cnameBlocklistCheck)
-                        ) {
-                            AppLog.d(TAG) { "DNS CNAME-cloaked block: domain=$domain qtype=$qtype" }
-                            return DnsQueryResult(
-                                success = true,
-                                responseBytes = responseBytes,
-                                responseTime = outcome.elapsedMs,
-                                error = null,
-                                blocked = true
-                            )
-                        }
+                    rcode == DNS_RCODE_NOERROR && answerCount > 0 -> {
                         val ttlSeconds = clampPositiveDnsTtlsInPlace(responseBytes, qtype)
-                        if (ttlSeconds != null) {
+                        if (canStoreResponse && ttlSeconds != null && !dnsResponseHasOpt(responseBytes)) {
                             responseCache.put(queryKey, responseBytes, ttlSeconds, cacheGeneration)
                         }
                         AppLog.d(TAG) {
                             "DNS success: domain=$domain qtype=$qtype server=${outcome.server.name} time=${outcome.elapsedMs}ms"
                         }
-                        return DnsQueryResult(
-                            success = true,
-                            responseBytes = responseBytes,
-                            responseTime = outcome.elapsedMs,
-                            error = null
-                        )
+                        return DnsQueryResult(true, responseBytes, outcome.elapsedMs, null)
                     }
-                    (rcode == 3 && answerCount == 0) || (rcode == 0 && answerCount == 0) -> {
-                        // NXDOMAIN / NODATA: cache by SOA MINIMUM (RFC 2308).
-                        extractNegativeTtlSeconds(responseBytes)?.let { negativeTtl ->
-                            responseCache.putNegative(queryKey, responseBytes, negativeTtl, cacheGeneration)
+                    rcode == 3 || (rcode == DNS_RCODE_NOERROR && answerCount == 0) -> {
+                        // NXDOMAIN may carry CNAMEs. Without authority SOA it is
+                        // returned to the client but deliberately not negative-cached.
+                        if (canStoreResponse && !dnsResponseHasOpt(responseBytes)) {
+                            extractNegativeTtlSeconds(responseBytes)?.let { negativeTtl ->
+                                responseCache.putNegative(queryKey, responseBytes, negativeTtl, cacheGeneration)
+                            }
                         }
-                        AppLog.d(TAG) {
-                            "DNS negative: domain=$domain qtype=$qtype rcode=$rcode server=${outcome.server.name}"
-                        }
-                        return DnsQueryResult(
-                            success = true,
-                            responseBytes = responseBytes,
-                            responseTime = outcome.elapsedMs,
-                            error = null
-                        )
+                        return DnsQueryResult(true, responseBytes, outcome.elapsedMs, null)
                     }
-                    rcode == 2 -> {
-                        // Hold the first SERVFAIL as a fallback instead of letting
-                        // it win the race; a healthy server may still answer.
+                    rcode == DNS_RCODE_SERVFAIL -> {
                         if (servfailFallback == null) {
                             servfailFallback = outcome
-                            servfailGraceDeadlineMs =
-                                monotonicNowMs() + SERVFAIL_RACE_GRACE_MS
+                            servfailGraceDeadlineMs = minOf(
+                                deadlineMs, saturatingAdd(monotonicNowMs(), SERVFAIL_RACE_GRACE_MS)
+                            )
                         }
                     }
-                    else -> {
-                        if (firstError == null) firstError = "Upstream rcode=$rcode"
-                    }
+                    else -> if (firstError == null) firstError = "Upstream rcode=$rcode"
                 }
             }
 
             servfailFallback?.let { fallback ->
-                // No server produced a usable answer inside the grace window:
-                // return the real SERVFAIL response and briefly fail fast.
-                AppLog.e(TAG) {
-                    "DNS SERVFAIL fallback: domain=$domain qtype=$qtype server=${fallback.server.name}"
-                }
-                responseCache.putServfail(queryKey, SERVFAIL_CACHE_TTL_SECONDS)
-                return DnsQueryResult(
-                    success = true,
-                    responseBytes = fallback.result.responseBytes,
-                    responseTime = fallback.elapsedMs,
-                    error = null
-                )
+                if (cacheResults) responseCache.putServfail(queryKey, SERVFAIL_CACHE_TTL_SECONDS)
+                return DnsQueryResult(true, fallback.result.responseBytes, fallback.elapsedMs, null)
             }
-
-            AppLog.e(TAG) { "DNS failed: domain=$domain qtype=$qtype error=$firstError" }
-            responseCache.putServfail(queryKey, SERVFAIL_CACHE_TTL_SECONDS)
-            return DnsQueryResult(
-                success = false,
-                responseBytes = null,
-                responseTime = 0,
-                error = firstError ?: "All DNS queries failed"
-            )
+            val error = when {
+                isShutdown -> "Executor is shut down"
+                monotonicNowMs() >= deadlineMs -> "Upstream deadline exceeded"
+                else -> firstError ?: "All DNS queries failed"
+            }
+            if (cacheResults && !isShutdown) responseCache.putServfail(queryKey, SERVFAIL_CACHE_TTL_SECONDS)
+            return DnsQueryResult(false, null, 0, error)
         } finally {
-            // 赢家已定（或全部失败）：取消剩余腿；它们在下一个切片退出并归还 socket。
             legs.forEach { it.cancel() }
             outcomes.close()
         }
     }
 
-    /**
-     * Blocking UDP lookup. Runs directly on the race leg (raceScope already uses
-     * upstreamIo), so it deliberately avoids an extra withContext dispatch per
-     * leg. [raceJob] is the leg's own Job: once the leg loses the race it turns
-     * inactive and [receiveMatchingResponse] exits on its next poll slice.
-     */
     private fun queryPlainDns(
         request: ByteArray,
         requestOffset: Int,
         requestLength: Int,
         serverAddress: String,
-        timeoutMs: Long,
+        deadlineMs: Long,
         raceJob: Job?
     ): DnsQueryResult {
-        val endpoint = resolveServerEndpoint(serverAddress)
+        ensureDeadline(deadlineMs, raceJob)
+        val endpoint = resolveServerEndpoint(serverAddress, deadlineMs, raceJob)
         val wrapper = acquireUdpSocket(serverAddress, endpoint)
-
         return try {
+            ensureDeadline(deadlineMs, raceJob)
             wrapper.requestPacket.setData(request, requestOffset, requestLength)
             wrapper.socket.send(wrapper.requestPacket)
-
-            receiveMatchingResponse(
-                wrapper, request, requestOffset, requestLength, endpoint, timeoutMs, raceJob
-            )
+            if (monotonicNowMs() >= deadlineMs) return DnsQueryResult(false, null, 0, "Timeout")
+            receiveMatchingResponse(wrapper, request, requestOffset, requestLength, deadlineMs, raceJob)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             wrapper.isValid = false
             closeUdpSocket(wrapper)
-            // 失效端点缓存：hostname 型服务器换地址后，下一次查询会重新解析。
-            invalidateServerEndpoint(serverAddress)
+            invalidateServerEndpoint(serverAddress, endpoint)
             DnsQueryResult(false, null, 0, e.message)
         } finally {
-            // Lost the race or completed normally: do NOT close a valid pooled socket.
-            // The blocked receive returns at its next cancel-poll slice and hands the
-            // socket back to the pool; any late datagram is drained by the next receive
-            // loop via question-section matching.
-            releaseUdpSocket(serverAddress, wrapper)
+            // Normal cancellation returns a healthy socket to its CURRENT pool.
+            releaseUdpSocket(wrapper)
         }
     }
 
-    /** True when a losing (cancelled) race leg should stop waiting. */
-    private fun isRaceCancelled(raceJob: Job?): Boolean = raceJob?.isActive == false
+    private fun isRaceCancelled(raceJob: Job?): Boolean =
+        raceJob?.isActive == false || isShutdown || Thread.currentThread().isInterrupted
 
-    /**
-     * Drain-receive loop for a pooled connected socket. Skips stale datagrams
-     * left by previously cancelled queries and waits until this query's own
-     * response arrives or the overall deadline hits. Timeouts do NOT poison
-     * the socket, so it stays in the pool.
-     *
-     * Waits in slices: [CANCEL_CHECK_INTERVAL_MS] during the first
-     * [CANCEL_FAST_POLL_WINDOW_MS], then [IDLE_CHECK_INTERVAL_MS], so a losing
-     * leg still returns promptly without making a healthy slow query build a
-     * timeout exception 20x/s. Once the race is lost ([raceJob] inactive) the
-     * loop returns immediately, releasing the thread and the socket without
-     * waiting out the full deadline. A late datagram is drained by the next
-     * receive loop and rejected by question matching.
-     */
+    private fun ensureDeadline(deadlineMs: Long, raceJob: Job?) {
+        if (isRaceCancelled(raceJob)) throw CancellationException("DNS query cancelled")
+        if (monotonicNowMs() >= deadlineMs) throw SocketTimeoutException("DNS query timeout")
+    }
+
     private fun receiveMatchingResponse(
         wrapper: ReusableUdpSocket,
         request: ByteArray,
         requestOffset: Int,
         requestLength: Int,
-        endpoint: ServerEndpoint,
-        timeoutMs: Long,
+        deadlineMs: Long,
         raceJob: Job?
     ): DnsQueryResult {
         val buffer = wrapper.responseBuffer
         val responsePacket = wrapper.responsePacket
         val startMs = monotonicNowMs()
-        val deadlineMs = startMs + timeoutMs
         while (true) {
-            if (isRaceCancelled(raceJob)) {
-                return DnsQueryResult(false, null, 0, "Cancelled")
-            }
+            if (isRaceCancelled(raceJob)) return DnsQueryResult(false, null, 0, "Cancelled")
             val now = monotonicNowMs()
-            val remainingMs = (deadlineMs - now).coerceAtLeast(1L)
+            val remainingMs = deadlineMs - now
+            if (remainingMs <= 0L) return DnsQueryResult(false, null, 0, "Timeout")
             val sliceMs = if (now - startMs < CANCEL_FAST_POLL_WINDOW_MS) {
                 CANCEL_CHECK_INTERVAL_MS
-            } else {
-                IDLE_CHECK_INTERVAL_MS
-            }
-            wrapper.socket.soTimeout = remainingMs.coerceAtMost(sliceMs).toInt()
+            } else IDLE_CHECK_INTERVAL_MS
+            wrapper.socket.soTimeout = remainingMs.coerceAtMost(sliceMs).coerceAtLeast(1L).toInt()
             responsePacket.setData(buffer, 0, buffer.size)
             responsePacket.length = buffer.size
             try {
                 wrapper.socket.receive(responsePacket)
             } catch (_: SocketTimeoutException) {
-                if (monotonicNowMs() >= deadlineMs) {
-                    return DnsQueryResult(false, null, 0, "Timeout")
-                }
                 continue
             }
-            if (!isExpectedResponseSource(responsePacket, endpoint)) {
-                continue
-            }
+            if (!isExpectedResponseSource(responsePacket, wrapper.endpoint)) continue
             val length = responsePacket.length
             val responseBytes = buffer.copyOfRange(0, length)
-            if (!isValidDnsResponse(request, requestOffset, requestLength, responseBytes)) {
-                continue
-            }
+            if (!isValidDnsResponse(request, requestOffset, requestLength, responseBytes)) continue
             return DnsQueryResult(
-                success = true,
-                responseBytes = responseBytes,
-                responseTime = 0,
-                error = null,
-                udpBufferSaturated = length >= buffer.size
+                true, responseBytes, 0, null, udpBufferSaturated = length >= buffer.size
             )
         }
     }
 
-    /**
-     * DNS over TCP with the 2-byte length framing from RFC 7766. Used when a
-     * UDP response arrives truncated (TC=1); not part of the hot path.
-     *
-     * Blocking reads run in adaptive slices ([CANCEL_CHECK_INTERVAL_MS], then
-     * [IDLE_CHECK_INTERVAL_MS]) tied to a single overall deadline, so a losing
-     * TCP leg observes cancellation shortly after the race ends instead of
-     * pinning its thread for the full timeout.
-     */
+    /** One-shot TCP fallback uses the SAME absolute deadline as resolve/UDP/connect. */
     private fun queryTcpDns(
         request: ByteArray,
         requestOffset: Int,
         requestLength: Int,
         serverAddress: String,
-        timeoutMs: Long,
+        deadlineMs: Long,
         raceJob: Job?
     ): DnsQueryResult {
         var socket: Socket? = null
         return try {
-            val endpoint = resolveServerEndpoint(serverAddress)
+            ensureDeadline(deadlineMs, raceJob)
+            val endpoint = resolveServerEndpoint(serverAddress, deadlineMs, raceJob)
+            ensureDeadline(deadlineMs, raceJob)
             socket = Socket()
             tcpSocketProtector?.invoke(socket)
-            // Nagle would hold the payload behind the 2-byte length until its
-            // ACK arrives (delayed-ACK ~40 ms) on this one-shot request.
             socket.tcpNoDelay = true
-            socket.connect(InetSocketAddress(endpoint.address, endpoint.port), timeoutMs.toInt())
-
-            val startMs = monotonicNowMs()
-            val deadlineMs = startMs + timeoutMs
+            val connectRemaining = remainingAtLeastOne(deadlineMs)
+            socket.connect(
+                InetSocketAddress(endpoint.address, endpoint.port),
+                connectRemaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            )
+            if (monotonicNowMs() >= deadlineMs || isRaceCancelled(raceJob)) {
+                return DnsQueryResult(false, null, 0, "TCP timeout")
+            }
             val out = socket.getOutputStream()
-            // One write: RFC 7766 length prefix + message, no Nagle interaction.
             val framed = ByteArray(2 + requestLength)
             framed[0] = ((requestLength shr 8) and 0xFF).toByte()
             framed[1] = (requestLength and 0xFF).toByte()
             System.arraycopy(request, requestOffset, framed, 2, requestLength)
             out.write(framed)
             out.flush()
+            if (monotonicNowMs() >= deadlineMs) return DnsQueryResult(false, null, 0, "TCP timeout")
 
             val input = socket.getInputStream()
             val lengthBytes = ByteArray(2)
-            if (!readTcpFully(input, lengthBytes, 0, 2, socket, startMs, deadlineMs, raceJob)) {
-                return DnsQueryResult(
-                    false, null, 0, tcpReadFailure("TCP framing", raceJob, deadlineMs)
-                )
+            if (!readTcpFully(input, lengthBytes, 0, 2, socket, deadlineMs, raceJob)) {
+                return DnsQueryResult(false, null, 0, tcpReadFailure("TCP framing", raceJob, deadlineMs))
             }
-            val responseLength =
-                ((lengthBytes[0].toInt() and 0xFF) shl 8) or (lengthBytes[1].toInt() and 0xFF)
-            if (responseLength < 12 || responseLength > 65535) {
-                return DnsQueryResult(false, null, 0, "Bad TCP DNS length")
-            }
+            val responseLength = ((lengthBytes[0].toInt() and 0xFF) shl 8) or (lengthBytes[1].toInt() and 0xFF)
+            if (responseLength < 12) return DnsQueryResult(false, null, 0, "Bad TCP DNS length")
             val responseBytes = ByteArray(responseLength)
-            if (!readTcpFully(input, responseBytes, 0, responseLength, socket, startMs, deadlineMs, raceJob)) {
-                return DnsQueryResult(
-                    false, null, 0, tcpReadFailure("TCP body", raceJob, deadlineMs)
-                )
+            if (!readTcpFully(input, responseBytes, 0, responseLength, socket, deadlineMs, raceJob)) {
+                return DnsQueryResult(false, null, 0, tcpReadFailure("TCP body", raceJob, deadlineMs))
             }
             if (!isValidDnsResponse(request, requestOffset, requestLength, responseBytes)) {
                 return DnsQueryResult(false, null, 0, "Mismatched DNS response")
             }
-            DnsQueryResult(success = true, responseBytes = responseBytes, responseTime = 0, error = null)
+            DnsQueryResult(true, responseBytes, 0, null)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: SocketTimeoutException) {
             DnsQueryResult(false, null, 0, "TCP timeout")
         } catch (e: Exception) {
             DnsQueryResult(false, null, 0, e.message)
         } finally {
-            runCatching { socket?.close() }
+            try {
+                socket?.close()
+            } catch (_: Exception) {
+            }
         }
     }
 
-    /** Error label for a failed sliced TCP read. */
     private fun tcpReadFailure(part: String, raceJob: Job?, deadlineMs: Long): String = when {
         isRaceCancelled(raceJob) -> "TCP cancelled"
         monotonicNowMs() >= deadlineMs -> "TCP timeout"
         else -> "$part EOF"
     }
 
-    /**
-     * Reads exactly [length] bytes into [target], polling for cancellation on
-     * adaptive slices ([startMs] anchors the fast window) and respecting
-     * [deadlineMs]. Returns false on EOF, deadline expiry, or cancellation.
-     */
     private fun readTcpFully(
         input: InputStream,
         target: ByteArray,
         offset: Int,
         length: Int,
         socket: Socket,
-        startMs: Long,
         deadlineMs: Long,
         raceJob: Job?
     ): Boolean {
+        val startMs = monotonicNowMs()
         var read = 0
         while (read < length) {
             if (isRaceCancelled(raceJob)) return false
@@ -832,10 +679,8 @@ class DnsQueryExecutor(
             if (remainingMs <= 0L) return false
             val sliceMs = if (now - startMs < CANCEL_FAST_POLL_WINDOW_MS) {
                 CANCEL_CHECK_INTERVAL_MS
-            } else {
-                IDLE_CHECK_INTERVAL_MS
-            }
-            socket.soTimeout = minOf(remainingMs, sliceMs).toInt()
+            } else IDLE_CHECK_INTERVAL_MS
+            socket.soTimeout = minOf(remainingMs, sliceMs).coerceAtLeast(1L).toInt()
             val n = try {
                 input.read(target, offset + read, length - read)
             } catch (_: SocketTimeoutException) {
@@ -848,32 +693,45 @@ class DnsQueryExecutor(
     }
 
     /**
-     * 解析并缓存上游端点。连接/发送失败时由 [invalidateServerEndpoint] 失效，
-     * hostname 型服务器换地址后下一次查询会重新解析。
+     * InetAddress.getByName cannot be reliably interrupted. It runs on an
+     * isolated executor and is awaited in deadline/cancellation slices. A late
+     * resolution is discarded by the timed-out caller and performs no I/O.
      */
-    private fun resolveServerEndpoint(serverAddress: String): ServerEndpoint {
-        return serverEndpoints[serverAddress] ?: buildServerEndpoint(serverAddress).also {
-            serverEndpoints[serverAddress] = it
+    private fun resolveServerEndpoint(serverAddress: String, deadlineMs: Long, raceJob: Job?): ServerEndpoint {
+        ensureDeadline(deadlineMs, raceJob)
+        serverEndpoints[serverAddress]?.let { return it }
+        if (isShutdown) throw IOException("Executor is shut down")
+        val (host, port) = DnsServer.parseAddress(serverAddress)
+            ?: throw IllegalArgumentException("Invalid DNS server address: $serverAddress")
+        val future = resolutionExecutor.submit(Callable {
+            ServerEndpoint(addressResolver(host), port)
+        })
+        try {
+            while (true) {
+                if (isRaceCancelled(raceJob)) throw CancellationException("DNS resolution cancelled")
+                val remaining = deadlineMs - monotonicNowMs()
+                if (remaining <= 0L) throw SocketTimeoutException("DNS resolution timeout")
+                val wait = minOf(remaining, CANCEL_CHECK_INTERVAL_MS).coerceAtLeast(1L)
+                try {
+                    val resolved = future.get(wait, TimeUnit.MILLISECONDS)
+                    if (monotonicNowMs() >= deadlineMs || isShutdown) {
+                        throw SocketTimeoutException("DNS resolution timeout")
+                    }
+                    return serverEndpoints.putIfAbsent(serverAddress, resolved) ?: resolved
+                } catch (_: TimeoutException) {
+                    // Poll cancellation and the unified absolute deadline.
+                }
+            }
+        } catch (e: ExecutionException) {
+            val cause = e.cause
+            throw if (cause is Exception) cause else IOException("DNS resolution failed", e)
+        } finally {
+            if (!future.isDone) future.cancel(true)
         }
     }
 
-    private fun buildServerEndpoint(serverAddress: String): ServerEndpoint {
-        val (host, port) = DnsServer.parseAddress(serverAddress)
-            ?: throw IllegalArgumentException("Invalid DNS server address: $serverAddress")
-        return ServerEndpoint(InetAddress.getByName(host), port)
-    }
-
-    /** 失效端点缓存：下次查询重新解析（仅 hostname 型会真正重新走 DNS）。 */
-    private fun invalidateServerEndpoint(serverAddress: String) {
-        serverEndpoints.remove(serverAddress)
-    }
-
-    private fun isExpectedResponseSource(
-        responsePacket: DatagramPacket,
-        endpoint: ServerEndpoint
-    ): Boolean {
-        return responsePacket.port == endpoint.port && responsePacket.address == endpoint.address
-    }
+    private fun isExpectedResponseSource(packet: DatagramPacket, endpoint: ServerEndpoint): Boolean =
+        packet.port == endpoint.port && packet.address == endpoint.address
 
     private fun isValidDnsResponse(
         request: ByteArray,
@@ -882,56 +740,122 @@ class DnsQueryExecutor(
         response: ByteArray
     ): Boolean {
         if (requestLength < 12 || response.size < 12) return false
-
-        // Transaction ID match + connected UDP socket (kernel filters source) is sufficient
-        if (response[0] != request[requestOffset] || response[1] != request[requestOffset + 1]) {
-            return false
-        }
-
-        val responseFlags = ((response[2].toInt() and 0xFF) shl 8) or (response[3].toInt() and 0xFF)
-        val qrBit = (responseFlags shr 15) and 1
-        if (qrBit != 1) return false
-
-        // The question section must match this query: pooled sockets serve many
-        // queries, and a stale datagram from a cancelled query can share the
-        // 16-bit transaction ID.
+        if (response[0] != request[requestOffset] || response[1] != request[requestOffset + 1]) return false
+        if ((response[2].toInt() and 0x80) == 0) return false
         return dnsQuestionSectionMatches(request, requestOffset, requestLength, response)
     }
 
+    /** Get/create only the pool for THIS endpoint and generation; never reuse an old address. */
+    private fun poolFor(serverAddress: String, endpoint: ServerEndpoint): UdpSocketPool {
+        synchronized(poolLock) {
+            if (isShutdown) throw IOException("Executor is shut down")
+            val generation = socketGeneration
+            val existing = udpSocketPools[serverAddress]
+            if (existing != null &&
+                (existing.generation != generation || existing.endpoint != endpoint || existing.closed)
+            ) {
+                retirePoolLocked(serverAddress, existing)
+            }
+            return udpSocketPools.getOrPut(serverAddress) {
+                UdpSocketPool(serverAddress, endpoint, generation)
+            }
+        }
+    }
+
     private fun acquireUdpSocket(serverAddress: String, endpoint: ServerEndpoint): ReusableUdpSocket {
-        val pool = udpSocketPools.getOrPut(serverAddress) { UdpSocketPool() }
-        return pool.sockets.poll() ?: createUdpSocket(endpoint)
+        val pool = poolFor(serverAddress, endpoint)
+        synchronized(poolLock) {
+            while (true) {
+                val wrapper = pool.sockets.poll() ?: break
+                if (!pool.closed && !isShutdown && wrapper.generation == socketGeneration &&
+                    wrapper.endpoint == endpoint && wrapper.isValid
+                ) {
+                    return wrapper
+                }
+                closeUdpSocket(wrapper)
+            }
+        }
+        return createUdpSocket(pool)
     }
 
-    private fun releaseUdpSocket(serverAddress: String, wrapper: ReusableUdpSocket) {
-        if (!wrapper.isValid) return
-
-        // 停机后归还的 socket（排水复用让竞速输家在 shutdown 之后才结束 receive）：
-        // 直接关闭，不要用 getOrPut 重建已被清空的池子把 socket 停进去。
-        if (isShutdown) {
-            closeUdpSocket(wrapper)
-            return
-        }
-        // 跨默认网络切换的旧 socket：路由可能已失效，关闭而不是回池。
-        if (wrapper.generation != socketGeneration) {
-            closeUdpSocket(wrapper)
-            return
-        }
-
-        val pool = udpSocketPools.getOrPut(serverAddress) { UdpSocketPool() }
-        if (!pool.sockets.offer(wrapper)) {
-            closeUdpSocket(wrapper)
-        }
-    }
-
-    private fun createUdpSocket(endpoint: ServerEndpoint): ReusableUdpSocket {
+    private fun createUdpSocket(pool: UdpSocketPool): ReusableUdpSocket {
+        if (isShutdown) throw IOException("Executor is shut down")
         val socket = DatagramSocket()
-        socketProtector?.invoke(socket)
-        socket.connect(endpoint.address, endpoint.port)
-        return ReusableUdpSocket(socket, socketGeneration)
+        try {
+            socketProtector?.invoke(socket)
+            socket.connect(pool.endpoint.address, pool.endpoint.port)
+            val wrapper = ReusableUdpSocket(socket, pool)
+            synchronized(poolLock) {
+                if (isShutdown || pool.closed || pool.generation != socketGeneration ||
+                    udpSocketPools[pool.serverAddress] !== pool
+                ) {
+                    closeUdpSocket(wrapper)
+                    throw IOException("Socket pool changed during connect")
+                }
+            }
+            return wrapper
+        } catch (e: Exception) {
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+            throw e
+        }
+    }
+
+    private fun releaseUdpSocket(wrapper: ReusableUdpSocket) {
+        if (!wrapper.isValid) {
+            closeUdpSocket(wrapper)
+            return
+        }
+        if (!offerUdpSocket(wrapper)) closeUdpSocket(wrapper)
+    }
+
+    /** Atomic with network/shutdown retirement, so no wrapper can leak into a detached pool. */
+    private fun offerUdpSocket(wrapper: ReusableUdpSocket): Boolean {
+        synchronized(poolLock) {
+            val pool = wrapper.pool
+            if (!isShutdown && !pool.closed && wrapper.isValid &&
+                pool.generation == socketGeneration && udpSocketPools[pool.serverAddress] === pool &&
+                pool.sockets.offer(wrapper)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun invalidateServerEndpoint(serverAddress: String, endpoint: ServerEndpoint) {
+        serverEndpoints.remove(serverAddress, endpoint)
+        synchronized(poolLock) {
+            val pool = udpSocketPools[serverAddress]
+            if (pool?.endpoint == endpoint) retirePoolLocked(serverAddress, pool)
+        }
+    }
+
+    /** Removes deleted servers and closes their idle sockets; active wrappers close on release. */
+    fun pruneServers(servers: Collection<DnsServer>) {
+        val retained = servers.mapTo(HashSet()) { it.address }
+        synchronized(poolLock) {
+            val removed = udpSocketPools.keys.filter { it !in retained }
+            removed.forEach { key ->
+                udpSocketPools[key]?.let { retirePoolLocked(key, it) }
+            }
+            serverEndpoints.keys.removeIf { it !in retained }
+        }
+    }
+
+    /** Alias suitable for repository update callbacks. */
+    fun updateServers(servers: Collection<DnsServer>) = pruneServers(servers)
+
+    private fun retirePoolLocked(key: String, pool: UdpSocketPool) {
+        if (udpSocketPools[key] === pool) udpSocketPools.remove(key)
+        pool.closed = true
+        while (true) closeUdpSocket(pool.sockets.poll() ?: break)
     }
 
     private fun closeUdpSocket(wrapper: ReusableUdpSocket) {
+        wrapper.isValid = false
         try {
             wrapper.socket.close()
         } catch (_: Exception) {
@@ -941,93 +865,80 @@ class DnsQueryExecutor(
     private fun patchResponseForClient(
         response: ByteArray,
         query: ByteArray,
-        queryOffset: Int
-    ): ByteArray {
+        queryOffset: Int,
+        queryLength: Int
+    ): ByteArray? {
         val patched = response.copyOf()
-        if (patched.size >= 2 && query.size - queryOffset >= 2) {
-            patched[0] = query[queryOffset]
-            patched[1] = query[queryOffset + 1]
-        }
-        if (patched.size > 2 && query.size - queryOffset > 2) {
-            patched[2] = ((patched[2].toInt() and 0xFE) or (query[queryOffset + 2].toInt() and 0x01)).toByte()
-        }
-        return patched
+        return if (patchDnsResponseForClient(patched, 0, patched.size, query, queryOffset, queryLength)) {
+            patched
+        } else null
     }
 
     private fun DnsQueryResult.forClient(
         query: ByteArray,
         queryOffset: Int,
+        queryLength: Int,
         responseTime: Long,
         patchResponse: Boolean
     ): DnsQueryResult {
         val response = responseBytes
-        if (!success || response == null) {
-            return copy(responseTime = responseTime)
-        }
-        if (!patchResponse) {
-            return copy(responseTime = responseTime)
-        }
-        // In-flight coalescing shares one upstream response; CNAME-cloaked hits
-        // must stay flagged so every waiter answers NXDOMAIN instead of caching.
-        if (blocked) {
-            return copy(responseTime = responseTime)
-        }
-        return copy(
-            responseBytes = patchResponseForClient(response, query, queryOffset),
-            responseTime = responseTime
-        )
+        if (!success || response == null) return copy(responseTime = responseTime)
+        if (!patchResponse) return copy(responseTime = responseTime)
+        val patched = patchResponseForClient(response, query, queryOffset, queryLength)
+            ?: return DnsQueryResult(false, null, responseTime, "Client question mismatch")
+        return copy(responseBytes = patched, responseTime = responseTime)
     }
 
+    /**
+     * Permanent executor shutdown: cancels refreshes, race legs and all callers,
+     * rejects new queries/prewarm/sockets, and closes every pool. Idempotent.
+     */
     fun shutdown() {
-        // 先置位：排水复用下，竞速输家的 socket 会在 shutdown 之后才结束 receive
-        // 并归还，releaseUdpSocket 需要知道直接关闭而不是回池。
-        isShutdown = true
+        synchronized(poolLock) {
+            if (isShutdown) return
+            isShutdown = true
+            udpSocketPools.toMap().forEach { (key, pool) -> retirePoolLocked(key, pool) }
+            serverEndpoints.clear()
+        }
+        activeCallers.forEach { it.cancel() }
+        activeCallers.clear()
         refreshScope.cancel()
-        // raceScope 故意不取消：stop 过程中 runDnsLoop 的 NonCancellable 排水仍会
-        // 处理排队查询并调用 query()，腿必须还能运行，否则 worker join 永久挂起。
+        raceScope.cancel()
         lastRefreshMs.clear()
         responseCache.clear()
         inFlightQueries.values.forEach { it.cancel() }
         inFlightQueries.clear()
-        udpSocketPools.values.forEach { pool ->
-            pool.sockets.forEach(::closeUdpSocket)
-            pool.sockets.clear()
-        }
-        udpSocketPools.clear()
     }
 
     fun clearResponseCache() {
         responseCache.clear()
-        // Requests started on the old network must not be joined by new callers.
         inFlightQueries.clear()
-        // 缓存已清空，旧的预取防抖记录不再有意义；及时释放域名 key。
         lastRefreshMs.clear()
     }
 
     /**
-     * Soft invalidation for default-network transitions: in-flight joins are
-     * dropped, but L2 entries are KEPT so expired rows can serve stale
-     * (RFC 8767) while a background refresh repopulates the cache.
-     *
-     * Connected UDP sockets cache their route at connect() time, so idle
-     * pooled sockets from the old network are closed and rebuilt. Wrappers
-     * still held by in-flight legs fail the [socketGeneration] check on
-     * release and are closed too.
+     * Default-network transition: retain positive/negative entries for stale
+     * serving, but clear SERVFAIL markers because the new route may be healthy.
+     * Old connected UDP pools/endpoints are retired atomically.
      */
     fun onDefaultNetworkChanged() {
         inFlightQueries.clear()
-        socketGeneration++
-        val stalePools = udpSocketPools.values.toList()
-        udpSocketPools.clear()
-        stalePools.forEach { pool ->
-            while (true) {
-                val wrapper = pool.sockets.poll() ?: break
-                closeUdpSocket(wrapper)
-            }
+        // Keep existing entries for stale-serve, but reject late writes from races
+        // that started on the previous network generation.
+        responseCache.advanceGeneration()
+        responseCache.clearServfailMarkers()
+        synchronized(poolLock) {
+            socketGeneration++
+            udpSocketPools.toMap().forEach { (key, pool) -> retirePoolLocked(key, pool) }
+            serverEndpoints.clear()
         }
-        // hostname 型上游在新网络下可能解析到不同地址。
-        serverEndpoints.clear()
     }
+
+    private fun remainingAtLeastOne(deadlineMs: Long): Long =
+        (deadlineMs - monotonicNowMs()).coerceAtLeast(1L)
+
+    private fun saturatingAdd(value: Long, delta: Long): Long =
+        if (Long.MAX_VALUE - value < delta) Long.MAX_VALUE else value + delta
 }
 
 data class DnsQueryResult(
@@ -1037,11 +948,8 @@ data class DnsQueryResult(
     val error: String?,
     val fromCache: Boolean = false,
     val stale: Boolean = false,
-    /** Positive answer whose CNAME chain hits the blocklist: answer NXDOMAIN. */
+    /** Positive answer or NXDOMAIN whose CNAME chain hits the blocklist. */
     val blocked: Boolean = false,
-    /**
-     * UDP datagram filled the entire receive buffer: the kernel may have
-     * silently truncated it, so the caller retries the same server over TCP.
-     */
+    /** UDP datagram filled the receive buffer and must be retried over TCP. */
     val udpBufferSaturated: Boolean = false
 )

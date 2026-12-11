@@ -47,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.res.stringResource
@@ -65,17 +66,28 @@ import com.deatrg.dnsfilter.ui.components.StatusDot
 fun DnsServersScreen(
     viewModel: DnsServersViewModel = viewModel(factory = DnsServersViewModel.Factory)
 ) {
-    val servers by viewModel.dnsServers.collectAsStateWithLifecycle(initialValue = emptyList())
+    val servers by viewModel.dnsServers.collectAsStateWithLifecycle()
     var showAddDialog by rememberSaveable { mutableStateOf(false) }
     var serverToDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
     var showResetConfirm by rememberSaveable { mutableStateOf(false) }
     val serverToDelete = servers.firstOrNull { it.id == serverToDeleteId }
     val enabledCount = servers.count { it.isEnabled }
     val snackbarHostState = remember { SnackbarHostState() }
+    val addFailedMessage = stringResource(R.string.dns_server_add_failed)
+    val updateFailedMessage = stringResource(R.string.dns_server_update_failed)
+    val deleteFailedMessage = stringResource(R.string.dns_server_delete_failed)
+    val resetFailedMessage = stringResource(R.string.dns_servers_reset_failed)
 
     LaunchedEffect(Unit) {
-        viewModel.errors.collect { message ->
-            snackbarHostState.showSnackbar(message)
+        viewModel.errors.collect { error ->
+            snackbarHostState.showSnackbar(
+                when (error) {
+                    DnsServerError.AddFailed -> addFailedMessage
+                    DnsServerError.UpdateFailed -> updateFailedMessage
+                    DnsServerError.DeleteFailed -> deleteFailedMessage
+                    DnsServerError.ResetFailed -> resetFailedMessage
+                }
+            )
         }
     }
 
@@ -259,17 +271,22 @@ private fun DnsServerRow(
                 IconButton(onClick = onDelete) {
                     Icon(
                         Icons.Outlined.Delete,
-                        contentDescription = stringResource(R.string.dns_server_delete),
+                        contentDescription = stringResource(
+                            R.string.dns_server_delete_named,
+                            server.name
+                        ),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
             val switchStateDescription =
                 stringResource(if (server.isEnabled) R.string.switch_on else R.string.switch_off)
+            val switchContentDescription = stringResource(R.string.dns_server_toggle_named, server.name)
             Switch(
                 checked = server.isEnabled,
                 onCheckedChange = { onToggle() },
                 modifier = Modifier.semantics {
+                    contentDescription = switchContentDescription
                     stateDescription = switchStateDescription
                 }
             )

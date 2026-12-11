@@ -24,13 +24,8 @@
 # encode/decode, no reflection/serialization), so R8 may shrink/rename them.
 # No broad keep needed.
 
-# Keep DataStore
--keepclassmembers class * extends com.google.protobuf.GeneratedMessageLite { *; }
-
-# OkHttp: rely on its bundled consumer ProGuard rules instead of keeping
-# the whole okhttp3.** tree (which defeats shrinking).
--dontwarn okhttp3.**
--dontwarn okio.**
+# DataStore Preferences and OkHttp/Okio ship their own consumer R8 rules.
+# No protobuf GeneratedMessageLite keep or whole-library dontwarn is needed.
 
 # Kotlinx Coroutines
 -keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}

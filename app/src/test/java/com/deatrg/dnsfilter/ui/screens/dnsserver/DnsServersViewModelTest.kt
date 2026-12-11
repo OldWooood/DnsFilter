@@ -51,11 +51,13 @@ class DnsServersViewModelTest {
         }
 
         override suspend fun deleteDnsServer(serverId: String) {
+            failWith?.let { throw it }
             deletedServerId = serverId
             backing.value = backing.value.filterNot { it.id == serverId }
         }
 
         override suspend fun resetToDefaults() {
+            failWith?.let { throw it }
             resetToDefaultsCalls++
         }
     }
@@ -130,8 +132,26 @@ class DnsServersViewModelTest {
         advanceUntilIdle()
 
         // 错误经缓冲 Channel 发出，界面不在收集也能事后消费到。
-        assertEquals("storage boom", viewModel.errors.first())
+        assertEquals(DnsServerError.AddFailed, viewModel.errors.first())
         assertEquals(null, repository.addedServer)
+    }
+
+    @Test
+    fun updateDeleteAndResetFailuresEmitTheirTypedErrors() = runTest(dispatcher) {
+        repository.failWith = IllegalStateException("storage boom")
+        val server = repository.dnsServers.value.first()
+
+        viewModel.toggleServer(server)
+        advanceUntilIdle()
+        assertEquals(DnsServerError.UpdateFailed, viewModel.errors.first())
+
+        viewModel.deleteServer(server.id)
+        advanceUntilIdle()
+        assertEquals(DnsServerError.DeleteFailed, viewModel.errors.first())
+
+        viewModel.resetToDefaults()
+        advanceUntilIdle()
+        assertEquals(DnsServerError.ResetFailed, viewModel.errors.first())
     }
 
     @Test

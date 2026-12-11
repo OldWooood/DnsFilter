@@ -23,6 +23,9 @@
     <string name="status_downloading_filter_rules">Downloading filter rules%1$s…</string>
     <string name="status_tap_enable_no_blocklist">Tap to enable protection (no blocklist configured)</string>
     <string name="status_tap_enable">Tap to enable protection</string>
+    <string name="dashboard_download_progress">Filter list download progress: %1$d/%2$d</string>
+    <string name="dashboard_download_progress_indeterminate">Downloading filter lists</string>
+    <string name="dashboard_block_rate_progress">Block rate: %1$s</string>
     <string name="action_stop">STOP</string>
     <string name="action_start">START</string>
 
@@ -47,6 +50,12 @@
     <string name="dns_server_enabled">Enabled</string>
     <string name="dns_server_disabled">Disabled</string>
     <string name="dns_server_delete">Delete</string>
+    <string name="dns_server_delete_named">Delete %1$s</string>
+    <string name="dns_server_toggle_named">Enable or disable %1$s</string>
+    <string name="dns_server_add_failed">Could not add DNS server</string>
+    <string name="dns_server_update_failed">Could not update DNS server</string>
+    <string name="dns_server_delete_failed">Could not delete DNS server</string>
+    <string name="dns_servers_reset_failed">Could not reset DNS servers</string>
     <string name="dns_servers_reset_defaults">Reset to Defaults</string>
     <string name="dns_server_delete_message">Are you sure you want to delete "%1$s"?</string>
     <string name="dns_servers_reset_message">Reset DNS servers to the defaults? Custom servers will be removed.</string>
@@ -76,6 +85,18 @@
     <string name="filter_list_delete_title">Delete Filter List</string>
     <string name="filter_list_delete_message">Are you sure you want to delete "%1$s"?</string>
     <string name="filter_list_manual_update">Update now</string>
+    <string name="filter_list_url_invalid">Enter a valid HTTP or HTTPS URL</string>
+    <string name="filter_list_delete_named">Delete %1$s</string>
+    <string name="filter_list_toggle_named">Enable or disable %1$s</string>
+    <string name="filter_list_refresh_progress">List refresh progress: %1$d / %2$d</string>
+    <string name="filter_list_error_duplicate">A filter list with this URL already exists</string>
+    <string name="filter_list_error_add_saved_with_errors">The list was saved, but its rules could not be refreshed. You can retry later.</string>
+    <string name="filter_list_error_add_failed">Couldn’t add the filter list. Please try again.</string>
+    <string name="filter_list_error_toggle_saved_with_errors">The setting was saved, but the list could not be refreshed. Previously cached rules will be used when available.</string>
+    <string name="filter_list_error_toggle_failed">Couldn’t update the filter list setting. Please try again.</string>
+    <string name="filter_list_error_refresh_partial">Some lists couldn’t be refreshed. Cached rules are still being used where available.</string>
+    <string name="filter_list_error_refresh_failed">Refresh failed and no usable rules are available. Check your connection and try again.</string>
+    <string name="filter_list_error_delete_failed">The list couldn’t be deleted completely. Please try again.</string>
 
     <!-- Service Notification -->
     <string name="notification_channel_name">DnsFilter Service</string>

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Reworked VPN runs to cancel rather than drain upstream work on stop, isolate executor/server/TUN state per run, recycle cancelled queue packets exactly once, and close TUN resources idempotently across stop/destroy; CNAME verdicts now follow blocklist generations.
+- Made blocklist refresh single-flight and generation-safe, distinguished usable cached data from complete refresh success, serialized atomic cache/metadata persistence, retried partial automatic-update failures, and added per-line/500k-domain memory budgets with bounded two-source downloads.
+- Hardened DNS semantics: plain-cache/in-flight responses restore the complete client Question, EDNS/CD/OPT-bearing requests bypass sharing, full RR validation precedes TTL/CNAME mutation, NXDOMAIN+CNAME is supported, and SOA-less negatives are not cached.
+- Bounded L2 by 8,192 entries and 16 MiB, rejected oversized/OPT-bearing cached responses, pinned UDP pools to endpoint/network generation, pruned removed servers, unified race deadlines including hostname resolution/TCP, and rejected old-network writes after transitions.
+- Filter add/toggle/refresh now validates HTTP(S) URLs and reports duplicate, partial, persistence, and download failures with localized UI events; StateFlow collection and navigation insets no longer show artificial initial/trimmed states.
+- Serialized complete VPN start/stop transitions, including queued toggles, and folded service `StartFailed` into the active start wait so immediate failure and timeout each produce exactly one error; cancellation restores the processing state.
+- Dashboard startup now honors `FilterRefreshResult.hasUsableData`, allowing startup with usable cached/partial blocklist data even when some lists fail.
+- Improved accessibility: localized DNS operation errors, server names on delete/toggle controls, progress descriptions for downloads and block rate, and non-duplicated navigation labels. Dashboard dates refresh on resume, clock/time-zone changes, and midnight.
+- Build/test maintenance: AGP is 9.5.3 with `compileSdk` 37.1 as required by Compose 1.13; UI test JUnit4 follows the production Compose BOM; removed broad protobuf/OkHttp/Okio R8 rules in favor of dependency consumer rules.
+- Added GitHub Actions for JVM tests, lint, debug APK assembly, and Compose instrumentation-test compilation, plus a three-tab/add-dialog smoke test. Device execution is not claimed by CI.
+
 ## 3.2.5 — 2026-12-09
 
 - Documentation & hygiene: rewrote `SPEC.md` to match current implementation, removed ABI-split APKs (the app has no native code, so splits only produced duplicate APKs — builds now emit a single universal APK), enabled Gradle configuration cache, single-sourced the AGP version, and narrowed the R8 keep rules (OkHttp now relies on its consumer rules).

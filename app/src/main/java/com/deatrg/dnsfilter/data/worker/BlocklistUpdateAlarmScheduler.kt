@@ -4,6 +4,7 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import java.time.ZonedDateTime
 
 class BlocklistUpdateAlarmScheduler(context: Context) {
@@ -66,10 +67,11 @@ class BlocklistUpdateAlarmScheduler(context: Context) {
      */
     fun scheduleRetry(failedAttempt: Int) {
         val pendingIntent = retryPendingIntent(failedAttempt + 1)
-        val triggerAtMillis = System.currentTimeMillis() + retryDelayMs(failedAttempt)
+        // 重试退避是相对时长，必须使用不受用户修改墙上时钟影响的 elapsed realtime。
+        val triggerAtMillis = SystemClock.elapsedRealtime() + retryDelayMs(failedAttempt)
         alarmManager.cancel(pendingIntent)
         alarmManager.setAndAllowWhileIdle(
-            AlarmManager.RTC_WAKEUP,
+            AlarmManager.ELAPSED_REALTIME_WAKEUP,
             triggerAtMillis,
             pendingIntent
         )

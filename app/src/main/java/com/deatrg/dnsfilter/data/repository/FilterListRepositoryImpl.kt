@@ -3,6 +3,9 @@ package com.deatrg.dnsfilter.data.repository
 import com.deatrg.dnsfilter.data.local.PreferencesManager
 import com.deatrg.dnsfilter.data.remote.DomainFilter
 import com.deatrg.dnsfilter.domain.model.FilterList
+import com.deatrg.dnsfilter.domain.model.FilterListOperationResult
+import com.deatrg.dnsfilter.domain.model.FilterRefreshResult
+import com.deatrg.dnsfilter.domain.model.isValidFilterListHttpUrl
 import com.deatrg.dnsfilter.domain.repository.FilterListRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -19,11 +22,9 @@ class FilterListRepositoryImpl(
     override val downloadProgress: Flow<Pair<Int, Int>?> = domainFilter.downloadProgress
     override val cacheVersion: Flow<Long> = domainFilter.cacheVersion
 
-    /**
-     * 添加过滤列表 - 立即下载并加载到内存
-     */
-    override suspend fun addFilterList(list: FilterList) {
-        // URL 去重（scheme/host 大小写与首尾空白不敏感；路径大小写敏感）。
+    override suspend fun addFilterList(list: FilterList): FilterListOperationResult {
+        if (!isValidFilterListHttpUrl(list.url)) return FilterListOperationResult.InvalidUrl
+
         var added = false
         val key = FilterList.normalizedUrlKey(list.url)
         preferencesManager.editFilterLists { current ->
@@ -34,76 +35,75 @@ class FilterListRepositoryImpl(
                 current + list
             }
         }
+        if (!added) return FilterListOperationResult.DuplicateUrl
 
-        // 立即下载（重复 URL 已被去重拦截时不再重复下载）
-        if (added && list.isEnabled) {
-            domainFilter.downloadFilterList(list)
-            // 更新 filterListsToLoad 并加载所有列表到内存（仅一次：
-            // setFilterLists 内部已从缓存发布，此前还叠加 reloadAllFromCache 重复解析）
-            syncEnabledLists()
-        }
+        // 新启用列表缺缓存时由统一加载管线下载，不依赖全局 isLoaded。
+        return loadFilterLists().toMutationResult()
     }
 
-    /**
-     * 更新过滤列表 - 如果 URL 变化则重新下载
-     */
-    override suspend fun updateFilterList(list: FilterList) {
-        var urlChanged = false
+    override suspend fun updateFilterList(list: FilterList): FilterListOperationResult {
+        if (!isValidFilterListHttpUrl(list.url)) return FilterListOperationResult.InvalidUrl
+
+        var found = false
+        var duplicate = false
+        val key = FilterList.normalizedUrlKey(list.url)
         preferencesManager.editFilterLists { current ->
-            current.map { existing ->
-                if (existing.id == list.id) {
-                    urlChanged = existing.url != list.url
-                    list
-                } else {
-                    existing
+            if (current.any { it.id != list.id && FilterList.normalizedUrlKey(it.url) == key }) {
+                duplicate = true
+                current
+            } else {
+                current.map { existing ->
+                    if (existing.id == list.id) {
+                        found = true
+                        list
+                    } else {
+                        existing
+                    }
                 }
             }
         }
+        if (duplicate) return FilterListOperationResult.DuplicateUrl
+        if (!found) return FilterListOperationResult.NotFound
 
-        // 如果启用状态或 URL 变化，重新下载
-        if (list.isEnabled && (urlChanged || !domainFilter.isLoaded.value)) {
-            domainFilter.downloadFilterList(list)
-        }
-        // 更新 filterListsToLoad 并从磁盘缓存重新加载到内存
-        syncEnabledLists()
+        // 每次按最新配置走加载：禁用会移除规则；重新启用且缺缓存会下载；URL 变化
+        // 会因 meta.url 不匹配而重新下载且绝不复用旧 URL 的条件请求头。
+        return loadFilterLists().toMutationResult()
     }
 
-    /**
-     * 删除过滤列表 - 清除缓存
-     */
     override suspend fun deleteFilterList(listId: String) {
         val listToRemove = preferencesManager.filterLists.first().find { it.id == listId }
-        preferencesManager.editFilterLists { current -> current.filterNot { it.id == listId } }
+        var remaining = preferencesManager.filterLists.first()
+        preferencesManager.editFilterLists { current ->
+            current.filterNot { it.id == listId }.also { remaining = it }
+        }
 
-        // 清除缓存
-        listToRemove?.let { domainFilter.removeFilterList(it) }
-
-        syncEnabledLists()
+        // 先推进 generation，再进行可能较慢/失败的磁盘删除，旧刷新不能复活规则。
+        domainFilter.updateFilterListsToLoad(remaining)
+        try {
+            listToRemove?.let { domainFilter.removeFilterList(it) }
+        } finally {
+            domainFilter.setFilterLists(remaining)
+        }
     }
 
-    /**
-     * 初始化时从本地缓存加载（不下载）
-     */
-    override suspend fun loadFilterLists(): Boolean {
-        // 只更新待加载列表，随后由 loadFilterLists 单次加载/下载并发布，
-        // 避免 syncEnabledLists 预加载一遍缓存再重复加载。
+    override suspend fun loadFilterLists(): FilterRefreshResult {
         domainFilter.updateFilterListsToLoad(preferencesManager.filterLists.first())
         return domainFilter.loadFilterLists()
     }
 
-    /**
-     * 刷新过滤列表（强制重新下载所有列表）
-     */
-    override suspend fun refreshLists(): Boolean {
+    override suspend fun refreshLists(): FilterRefreshResult {
         domainFilter.updateFilterListsToLoad(preferencesManager.filterLists.first())
         return domainFilter.loadFilterLists(forceReload = true)
     }
 
-    override fun getFilterLastUpdated(filterList: FilterList): Long? {
-        return domainFilter.getFilterLastUpdated(filterList)
-    }
+    override fun getFilterLastUpdated(filterList: FilterList): Long? =
+        domainFilter.getFilterLastUpdated(filterList)
 
-    private suspend fun syncEnabledLists() {
-        domainFilter.setFilterLists(preferencesManager.filterLists.first().filter { it.isEnabled })
+    private fun FilterRefreshResult.toMutationResult(): FilterListOperationResult {
+        return if (allListsRefreshed) {
+            FilterListOperationResult.Success
+        } else {
+            FilterListOperationResult.SavedWithErrors(this)
+        }
     }
 }

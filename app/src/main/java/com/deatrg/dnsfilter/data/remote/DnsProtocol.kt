@@ -22,7 +22,6 @@ internal const val POSITIVE_DNS_MAX_TTL_SECONDS = 6L * 60L * 60L
 internal const val BLOCKED_DOMAIN_TTL_SECONDS = 24L * 60L * 60L
 
 /** Negative responses (NXDOMAIN/NODATA) are cached by SOA MINIMUM, capped to this window. */
-internal const val NEGATIVE_DNS_DEFAULT_TTL_SECONDS = 60L
 internal const val NEGATIVE_DNS_MAX_TTL_SECONDS = 60L * 60L
 /** Upstream failures (timeout/refused/SERVFAIL) are cached briefly per RFC 9520. */
 internal const val SERVFAIL_CACHE_TTL_SECONDS = 10L
@@ -30,7 +29,6 @@ internal const val SERVFAIL_CACHE_TTL_SECONDS = 10L
 internal const val STALE_DNS_TTL_SECONDS = 30L
 /** How long after expiry an entry may still be served stale while refreshing in background. */
 internal const val STALE_DNS_MAX_WINDOW_SECONDS = 3L * 24L * 60L * 60L
-internal const val DNS_TCP_TIMEOUT_MS = 5000
 
 internal const val DNS_RCODE_NOERROR = 0
 internal const val DNS_RCODE_SERVFAIL = 2
@@ -46,6 +44,9 @@ internal const val DNS_TYPE_AAAA = 28
 internal const val DNS_TYPE_SVCB = 64
 internal const val DNS_TYPE_HTTPS = 65
 private const val DNS_CLASS_IN = 1
+private const val DNS_TYPE_NS = 2
+private const val DNS_TYPE_PTR = 12
+private const val DNS_TYPE_MX = 15
 
 private val BLOCKED_SOA_MNAME = byteArrayOf(
     9, 'd'.code.toByte(), 'n'.code.toByte(), 's'.code.toByte(), 'f'.code.toByte(),
@@ -126,6 +127,106 @@ fun skipDnsName(data: ByteArray, offset: Int, length: Int): Int? {
     }
 
     return null
+}
+
+/**
+ * Strict, read-only structural validation for a complete DNS message.
+ *
+ * Unlike the hot-path query parser this walks every question and every RR in
+ * QD/AN/NS/AR, checks compression targets and cycles, and proves every RR
+ * header/RDATA lies inside the datagram before a caller mutates TTLs or CNAMEs.
+ */
+internal fun validateDnsMessageStructure(
+    data: ByteArray,
+    dnsStart: Int = 0,
+    dnsLength: Int = data.size - dnsStart
+): Boolean {
+    if (dnsStart < 0 || dnsLength < DNS_HEADER_SIZE || dnsStart > data.size - dnsLength) return false
+    val end = dnsStart + dnsLength
+    var offset = dnsStart + DNS_HEADER_SIZE
+    repeat(readUInt16(data, dnsStart + 4)) {
+        offset = skipValidatedDnsName(data, offset, dnsStart, end) ?: return false
+        if (offset > end - 4) return false
+        offset += 4
+    }
+    val recordCount = readUInt16(data, dnsStart + 6) +
+        readUInt16(data, dnsStart + 8) + readUInt16(data, dnsStart + 10)
+    repeat(recordCount) {
+        offset = skipValidatedDnsName(data, offset, dnsStart, end) ?: return false
+        if (offset > end - 10) return false
+        val type = readUInt16(data, offset)
+        val rdataLength = readUInt16(data, offset + 8)
+        val rdataStart = offset + 10
+        if (rdataStart > end - rdataLength) return false
+        val rdataEnd = rdataStart + rdataLength
+        when (type) {
+            DNS_TYPE_CNAME, DNS_TYPE_NS, DNS_TYPE_PTR -> {
+                if (skipValidatedDnsName(data, rdataStart, dnsStart, rdataEnd) != rdataEnd) return false
+            }
+            DNS_TYPE_SOA -> {
+                val afterMname = skipValidatedDnsName(data, rdataStart, dnsStart, rdataEnd) ?: return false
+                val afterRname = skipValidatedDnsName(data, afterMname, dnsStart, rdataEnd) ?: return false
+                if (afterRname != rdataEnd - 20) return false
+            }
+            DNS_TYPE_MX -> {
+                if (rdataLength < 3 ||
+                    skipValidatedDnsName(data, rdataStart + 2, dnsStart, rdataEnd) != rdataEnd
+                ) return false
+            }
+        }
+        offset = rdataEnd
+    }
+    // A UDP/TCP DNS message has one exact length; unexplained trailing bytes are malformed.
+    return offset == end
+}
+
+/** Returns the end of the name's on-wire encoding, following pointers only for validation. */
+private fun skipValidatedDnsName(data: ByteArray, start: Int, base: Int, end: Int): Int? {
+    if (start < base || start >= end) return null
+    var offset = start
+    var encodedEnd = -1
+    var expandedLength = 0
+    var pointerJumps = 0
+    while (true) {
+        if (offset < base || offset >= end) return null
+        val length = data[offset].toInt() and 0xFF
+        when {
+            length == 0 -> return if (encodedEnd >= 0) encodedEnd else offset + 1
+            (length and 0xC0) == 0xC0 -> {
+                if (offset + 1 >= end) return null
+                if (encodedEnd < 0) encodedEnd = offset + 2
+                // Labels always advance; only pointers can form a cycle. A small hop
+                // bound rejects cycles without allocating a visited set per name.
+                if (++pointerJumps > 8) return null
+                val pointer = ((length and 0x3F) shl 8) or (data[offset + 1].toInt() and 0xFF)
+                offset = base + pointer
+            }
+            (length and 0xC0) != 0 -> return null
+            else -> {
+                if (offset + 1 > end - length) return null
+                expandedLength += length + 1
+                if (expandedLength > 255) return null
+                offset += length + 1
+            }
+        }
+    }
+}
+
+/**
+ * Only plain, single-question queries may share L2 entries or in-flight work.
+ * EDNS/OPT (including DO), CD/AD and every additional-section variant bypass
+ * sharing so requests with different DNSSEC or additional semantics can never
+ * consume each other's response.
+ */
+internal fun isDnsRequestCacheEligible(data: ByteArray, offset: Int, length: Int): Boolean {
+    if (offset < 0 || length < DNS_HEADER_SIZE || offset > data.size - length) return false
+    val flags = readUInt16(data, offset + 2)
+    if ((flags and 0x8000) != 0 || (flags and 0x7800) != 0 || (flags and 0x0070) != 0) return false
+    if (readUInt16(data, offset + 4) != 1 || readUInt16(data, offset + 6) != 0 ||
+        readUInt16(data, offset + 8) != 0 || readUInt16(data, offset + 10) != 0
+    ) return false
+    val questionEnd = (skipDnsName(data, offset + DNS_HEADER_SIZE, offset + length) ?: return false) + 4
+    return questionEnd == offset + length
 }
 
 /**
@@ -271,6 +372,27 @@ private fun rewriteDnsTtlsInPlace(
     return minAnswerTtl
 }
 
+/** Whether a structurally validated response carries an OPT pseudo-record. */
+internal fun dnsResponseHasOpt(response: ByteArray): Boolean {
+    if (response.size < DNS_HEADER_SIZE) return false
+    val end = response.size
+    var offset = DNS_HEADER_SIZE
+    repeat(readUInt16(response, 4)) {
+        offset = (skipDnsName(response, offset, end) ?: return false) + 4
+        if (offset > end) return false
+    }
+    val recordCount = readUInt16(response, 6) + readUInt16(response, 8) + readUInt16(response, 10)
+    repeat(recordCount) {
+        val headerOffset = skipDnsName(response, offset, end) ?: return false
+        if (headerOffset > end - 10) return false
+        if (readUInt16(response, headerOffset) == DNS_TYPE_OPT) return true
+        val rdataLength = readUInt16(response, headerOffset + 8)
+        offset = headerOffset + 10 + rdataLength
+        if (offset > end) return false
+    }
+    return false
+}
+
 /** RCODE of a standalone DNS message, or null when malformed. */
 internal fun dnsResponseRcode(response: ByteArray): Int? {
     if (response.size < DNS_HEADER_SIZE) return null
@@ -301,23 +423,23 @@ internal fun minAnswerTtlSeconds(response: ByteArray): Long? {
 
 /**
  * Negative caching TTL per RFC 2308: min(SOA TTL, SOA MINIMUM), capped to
- * [NEGATIVE_DNS_MAX_TTL_SECONDS]. Returns null when the message is not a
- * cacheable negative response (NXDOMAIN or NODATA without SOA, MINIMUM == 0,
- * or malformed).
+ * [NEGATIVE_DNS_MAX_TTL_SECONDS]. NXDOMAIN may legally contain a CNAME chain.
+ * Returns null for non-negative responses, NXDOMAIN/NODATA without SOA,
+ * MINIMUM == 0, or malformed messages; an absent SOA is deliberately not
+ * replaced with a synthetic caching TTL.
  */
 internal fun extractNegativeTtlSeconds(
     response: ByteArray,
-    defaultTtlSeconds: Long = NEGATIVE_DNS_DEFAULT_TTL_SECONDS,
     maxTtlSeconds: Long = NEGATIVE_DNS_MAX_TTL_SECONDS
 ): Long? {
     if (response.size < DNS_HEADER_SIZE) return null
     val rcode = readUInt16(response, 2) and 0x0F
     val answerCount = readUInt16(response, 6)
-    val isNxDomain = rcode == 3 && answerCount == 0
+    val isNxDomain = rcode == 3
     val isNoData = rcode == 0 && answerCount == 0
     if (!isNxDomain && !isNoData) return null
 
-    val soaTtl = findFirstSoaTtl(response) ?: return defaultTtlSeconds.coerceIn(1, maxTtlSeconds)
+    val soaTtl = findFirstSoaTtl(response) ?: return null
     if (soaTtl <= 0) return null
     return soaTtl.coerceIn(1, maxTtlSeconds)
 }
@@ -376,9 +498,9 @@ private fun findFirstSoaTtl(response: ByteArray): Long? {
 }
 
 /**
- * Ages a cached negative response in place: rewrites the first authority SOA
- * record TTL and its MINIMUM field to the remaining TTL. Returns false when
- * malformed (caller may still serve the bytes as-is).
+ * Ages a cached negative response in place. NXDOMAIN can contain CNAMEs, so
+ * answer TTLs are aged as well as authority SOA TTL/MINIMUM. Returns false
+ * when malformed (callers only store structurally validated responses).
  */
 internal fun ageNegativeDnsTtlsInPlace(
     response: ByteArray,
@@ -386,30 +508,42 @@ internal fun ageNegativeDnsTtlsInPlace(
     dnsStart: Int = 0,
     dnsLength: Int = response.size - dnsStart
 ): Boolean {
-    if (dnsLength < DNS_HEADER_SIZE) return false
+    if (dnsStart < 0 || dnsLength < DNS_HEADER_SIZE || dnsStart > response.size - dnsLength) return false
     val end = dnsStart + dnsLength
-    val authorityCount = readUInt16(response, dnsStart + 8)
-    val start = authorityStart(response, dnsStart, dnsLength) ?: return false
-    var offset = start.recordOffset
-    repeat(authorityCount) {
+    val answerCount = readUInt16(response, dnsStart + 6)
+    val recordCount = answerCount + readUInt16(response, dnsStart + 8) + readUInt16(response, dnsStart + 10)
+    var offset = dnsStart + DNS_HEADER_SIZE
+    repeat(readUInt16(response, dnsStart + 4)) {
+        offset = (skipDnsName(response, offset, end) ?: return false) + 4
+        if (offset > end) return false
+    }
+    var touched = false
+    repeat(recordCount) { recordIndex ->
         val headerOffset = skipDnsName(response, offset, end) ?: return false
-        if (headerOffset + 10 > end) return false
+        if (headerOffset > end - 10) return false
         val type = readUInt16(response, headerOffset)
         val rdataLength = readUInt16(response, headerOffset + 8)
         val rdataStart = headerOffset + 10
+        if (rdataStart > end - rdataLength) return false
         val nextOffset = rdataStart + rdataLength
-        if (nextOffset > end) return false
-        if (type == DNS_TYPE_SOA && rdataLength >= 20) {
+        if (type != DNS_TYPE_OPT && type != DNS_TYPE_TKEY && type != DNS_TYPE_TSIG) {
             val ttl = readUInt32(response, headerOffset + 4)
-            val minimum = readUInt32(response, nextOffset - 4)
-            val remaining = (minOf(ttl, minimum) - ageSeconds.coerceAtLeast(0)).coerceAtLeast(0)
-            writeUInt32(response, headerOffset + 4, remaining)
-            writeUInt32(response, nextOffset - 4, remaining)
-            return true
+            val age = ageSeconds.coerceAtLeast(0)
+            if (type == DNS_TYPE_SOA && rdataLength >= 20) {
+                val minimum = readUInt32(response, nextOffset - 4)
+                val remaining = (minOf(ttl, minimum) - age).coerceAtLeast(0)
+                writeUInt32(response, headerOffset + 4, remaining)
+                writeUInt32(response, nextOffset - 4, remaining)
+            } else {
+                writeUInt32(response, headerOffset + 4, (ttl - age).coerceAtLeast(0))
+            }
+            // A well-formed cacheable negative has SOA; answer-only aging also
+            // makes this helper safe for an uncacheable negative served directly.
+            if (recordIndex < answerCount || type == DNS_TYPE_SOA) touched = true
         }
         offset = nextOffset
     }
-    return false
+    return touched
 }
 
 /**
@@ -645,6 +779,62 @@ internal fun patchDnsResponseForClient(
     packet[dnsStart + 2] = (
         (packet[dnsStart + 2].toInt() and 0xFE) or recursionDesired
     ).toByte()
+}
+
+/**
+ * Restores TXID/RD and the complete original Question after an upstream or
+ * shared response has been copied into a client buffer. In particular this
+ * preserves 0x20 QNAME casing for cache hits and coalesced waiters.
+ * Returns false when either question is malformed or their wire lengths differ.
+ */
+internal fun canPatchDnsResponseForClient(
+    packet: ByteArray,
+    dnsStart: Int,
+    responseLength: Int,
+    query: ByteArray,
+    queryOffset: Int,
+    queryLength: Int
+): Boolean {
+    if (dnsStart < 0 || responseLength < DNS_HEADER_SIZE || dnsStart > packet.size - responseLength ||
+        queryOffset < 0 || queryLength < DNS_HEADER_SIZE || queryOffset > query.size - queryLength
+    ) return false
+    if (readUInt16(packet, dnsStart + 4) != 1 || readUInt16(query, queryOffset + 4) != 1) return false
+    val responseNameEnd = skipDnsName(packet, dnsStart + DNS_HEADER_SIZE, dnsStart + responseLength) ?: return false
+    val queryNameEnd = skipDnsName(query, queryOffset + DNS_HEADER_SIZE, queryOffset + queryLength) ?: return false
+    val responseQuestionEnd = responseNameEnd + 4
+    val queryQuestionEnd = queryNameEnd + 4
+    return responseQuestionEnd <= dnsStart + responseLength && queryQuestionEnd <= queryOffset + queryLength &&
+        responseQuestionEnd - dnsStart == queryQuestionEnd - queryOffset
+}
+
+internal fun patchDnsResponseForClient(
+    packet: ByteArray,
+    dnsStart: Int,
+    responseLength: Int,
+    query: ByteArray,
+    queryOffset: Int,
+    queryLength: Int
+): Boolean {
+    if (!canPatchDnsResponseForClient(packet, dnsStart, responseLength, query, queryOffset, queryLength)) {
+        return false
+    }
+    val queryNameEnd = skipDnsName(query, queryOffset + DNS_HEADER_SIZE, queryOffset + queryLength) ?: return false
+    val queryQuestionEnd = queryNameEnd + 4
+    val questionLength = queryQuestionEnd - (queryOffset + DNS_HEADER_SIZE)
+    query.copyInto(
+        packet,
+        destinationOffset = dnsStart + DNS_HEADER_SIZE,
+        startIndex = queryOffset + DNS_HEADER_SIZE,
+        endIndex = queryOffset + DNS_HEADER_SIZE + questionLength
+    )
+    patchDnsResponseForClient(
+        packet,
+        dnsStart,
+        query[queryOffset],
+        query[queryOffset + 1],
+        query[queryOffset + 2].toInt() and 0x01
+    )
+    return true
 }
 
 /**

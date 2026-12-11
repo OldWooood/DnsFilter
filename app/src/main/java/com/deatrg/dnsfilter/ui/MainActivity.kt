@@ -46,7 +46,6 @@ private fun MainScreen() {
         modifier = Modifier.fillMaxSize(),
         bottomBar = {
             NavigationBar(
-                modifier = Modifier.height(76.dp),
                 containerColor = MaterialTheme.colorScheme.surface,
                 tonalElevation = 2.dp
             ) {
@@ -61,7 +60,8 @@ private fun MainScreen() {
                         icon = {
                             Icon(
                                 imageVector = if (selected) screen.filledIcon else screen.icon,
-                                contentDescription = stringResource(screen.titleRes),
+                                // NavigationBarItem 的文字标签已经提供名称，避免 TalkBack 重复朗读。
+                                contentDescription = null,
                                 modifier = Modifier.size(22.dp)
                             )
                         },

@@ -93,7 +93,7 @@ class DnsProtocolCacheTest {
         assertEquals(300L, extractNegativeTtlSeconds(nxdomain))
 
         val noSoa = buildNxDomainResponseWithoutAuthority()
-        assertEquals(NEGATIVE_DNS_DEFAULT_TTL_SECONDS, extractNegativeTtlSeconds(noSoa))
+        assertNull(extractNegativeTtlSeconds(noSoa))
 
         val positive = buildPositiveResponse()
         assertNull(extractNegativeTtlSeconds(positive))
@@ -401,6 +401,78 @@ class DnsProtocolCacheTest {
 
         assertTrue(anyCnameTargetMatches(response) { it == "example.com" })
         assertFalse(anyCnameTargetMatches(response) { it == "other.example.com" })
+    }
+
+    @Test
+    fun structuralValidationWalksEverySectionAndRejectsBadRdataLength() {
+        val response = buildPositiveResponse()
+        assertTrue(validateDnsMessageStructure(response))
+
+        response[12 + exampleQuestion().size + 10] = 0x7F // first RDLENGTH high byte
+        assertFalse(validateDnsMessageStructure(response))
+
+        val missingAdditional = buildPositiveResponse()
+        writeUInt16(missingAdditional, 10, 2)
+        assertFalse(validateDnsMessageStructure(missingAdditional))
+    }
+
+    @Test
+    fun structuralValidationRejectsCompressionPointerCycle() {
+        val response = buildPositiveResponse()
+        val answerOwner = 12 + exampleQuestion().size
+        // Point the answer owner at itself; validation must terminate and reject it.
+        writeUInt16(response, answerOwner, 0xC000 or answerOwner)
+        assertFalse(validateDnsMessageStructure(response))
+    }
+
+    @Test
+    fun cacheEligibilityRejectsCdAndAdditionalSemantics() {
+        val plain = buildQueryPacket()
+        assertTrue(isDnsRequestCacheEligible(plain, 0, plain.size))
+
+        val checkingDisabled = plain.copyOf()
+        checkingDisabled[3] = 0x10
+        assertFalse(isDnsRequestCacheEligible(checkingDisabled, 0, checkingDisabled.size))
+
+        val withOpt = plain.copyOf(plain.size + 11)
+        writeUInt16(withOpt, 10, 1)
+        var offset = plain.size
+        withOpt[offset++] = 0
+        writeUInt16(withOpt, offset, DNS_TYPE_OPT)
+        offset += 2
+        writeUInt16(withOpt, offset, 1232)
+        offset += 2
+        writeUInt32(withOpt, offset, 0x8000) // DO
+        offset += 4
+        writeUInt16(withOpt, offset, 0)
+        assertFalse(isDnsRequestCacheEligible(withOpt, 0, withOpt.size))
+    }
+
+    @Test
+    fun clientPatchRestoresCompleteOriginalQuestion() {
+        val query = buildQueryPacket()
+        query[0] = 0x55
+        query[13] = 'E'.code.toByte()
+        query[14] = 'X'.code.toByte()
+        val response = buildPositiveResponse()
+
+        assertTrue(patchDnsResponseForClient(response, 0, response.size, query, 0, query.size))
+
+        assertEquals(0x55, response[0].toInt() and 0xFF)
+        assertArrayEquals(
+            query.copyOfRange(12, 12 + exampleQuestion().size),
+            response.copyOfRange(12, 12 + exampleQuestion().size)
+        )
+    }
+
+    @Test
+    fun nxdomainWithCnameRemainsStructurallyValidButNeedsSoaForNegativeCache() {
+        val response = buildCnameResponse()
+        response[3] = 0x83.toByte()
+
+        assertTrue(validateDnsMessageStructure(response))
+        assertTrue(anyCnameTargetMatches(response) { it == "target.example.com" })
+        assertNull(extractNegativeTtlSeconds(response))
     }
 
     private fun buildQueryPacket(): ByteArray {

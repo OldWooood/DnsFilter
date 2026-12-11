@@ -78,18 +78,19 @@ class BlocklistUpdateAlarmReceiver : BroadcastReceiver() {
                 ServiceLocator.init(appContext)
                 val domainFilter = ServiceLocator.provideDomainFilter()
                 when {
-                    domainFilter.isLoading.value -> {
-                        AppLog.d(TAG) { "Blocklist refresh already running; automatic update skipped" }
-                        success = true
-                    }
-                    onlyIfStale && !isRefreshDue(domainFilter) -> {
+                    onlyIfStale && !domainFilter.isLoading.value && !isRefreshDue(domainFilter) -> {
                         AppLog.d(TAG) { "Blocklist cache still fresh; automatic update not needed" }
                         success = true
                     }
                     else -> {
-                        // DomainFilter 在下载失败时保留旧缓存数据。
-                        success = ServiceLocator.provideFilterListRepository().refreshLists()
-                        AppLog.d(TAG) { "Automatic blocklist refresh finished (success=$success)" }
+                        // 正在刷新时等待同一 single-flight 结果，绝不盲目当成成功。
+                        // 有旧缓存可用仍可能需要重试，因此只看 allListsRefreshed。
+                        val result = ServiceLocator.provideFilterListRepository().refreshLists()
+                        success = result.allListsRefreshed
+                        AppLog.d(TAG) {
+                            "Automatic blocklist refresh finished " +
+                                "(allListsRefreshed=$success hasUsableData=${result.hasUsableData})"
+                        }
                     }
                 }
             } catch (e: CancellationException) {

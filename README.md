@@ -8,8 +8,8 @@ A fast local DNS filtering proxy for Android. Intercepts DNS queries via Android
 - **Always-on VPN** — Can be set as "Always-on" in system settings (auto-restarts after reboot, optional "block connections without VPN"); revocation runs the full stop cleanup
 - **Domain Blocking** — Filters against AdAway-format blocklists. Supports multiple lists, add/remove/toggle, and manual refresh
 - **Concurrent Multi-Server Queries** — Sends DNS queries to all enabled upstream servers simultaneously, uses the fastest successful response; a fast SERVFAIL is held for a short grace window instead of beating a healthy server that is a few milliseconds slower, and a broken server address only fails its own attempt, never the race
-- **Two-Level DNS Caching** — Android Resolver is L1; an 8,192-entry L2 stores positive, RFC 2308 negative (NXDOMAIN/NODATA) and brief RFC 9520 SERVFAIL entries, returns correctly aged remaining TTLs, serves fresh and expired entries directly on the reader fast path, serves expired entries stale for up to 3 days (RFC 8767) while refreshing in the background, and prefetches hot near-expiry entries
-- **In-flight Query Coalescing** — Concurrent requests for the same domain/type/class join one in-flight upstream lookup instead of sending duplicates
+- **Two-Level DNS Caching** — Android Resolver is L1; an 8,192-entry / 16 MiB L2 stores positive, RFC 2308 negative (NXDOMAIN/NODATA) and brief RFC 9520 SERVFAIL entries, returns correctly aged remaining TTLs, serves fresh and expired entries directly on the reader fast path, serves expired entries stale for up to 3 days (RFC 8767) while refreshing in the background, and prefetches hot near-expiry entries
+- **In-flight Query Coalescing** — Concurrent plain requests for the same domain/type/class join one upstream lookup; EDNS/CD requests bypass sharing, and every waiter gets its own original Question back
 - **CNAME Cloaking Protection** — Positive answers whose CNAME chain hits the blocklist are answered NXDOMAIN instead, without polluting the cache; the verdict is remembered so repeats skip upstream
 - **TCP Fallback & Oversized Answers** — Upstream TC=1 answers (or datagrams that fill the 4,096-byte receive buffer) are retried over TCP to the same server (RFC 7766); the TUN MTU of 8000 lets big answers reach the client in a single UDP datagram
 - **UDP Socket Pooling** — Up to 64 reusable sockets per upstream server (16 prewarmed per server on VPN start, network changes, and upstream-address changes); pools are rebuilt on default-network changes because connected UDP sockets pin their route; sockets that lose a race are returned to the pool promptly (blocked receives poll for cancellation on adaptive 50 ms → 200 ms slices) with stale replies rejected by DNS question matching
@@ -32,7 +32,7 @@ A fast local DNS filtering proxy for Android. Intercepts DNS queries via Android
 ./gradlew assembleRelease
 ```
 
-APKs are output to `app/build/outputs/apk/release/`. The app contains no native code, so the build emits a single universal APK (no ABI splits).
+Release builds require a complete `key.properties` at the project root (`storeFile`, `storePassword`, `keyAlias`, and `keyPassword`); a missing file or property fails the build instead of producing an unsigned APK. APKs are output to `app/build/outputs/apk/release/`. The app contains no native code, so the build emits a single universal APK (no ABI splits).
 
 ### Debug Build
 
@@ -40,18 +40,28 @@ APKs are output to `app/build/outputs/apk/release/`. The app contains no native 
 ./gradlew assembleDebug
 ```
 
+### Verification
+
+```bash
+./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
+# With a connected device or emulator:
+./gradlew connectedDebugAndroidTest
+```
+
+GitHub Actions runs JVM tests, lint, the debug build, and instrumentation-test compilation. The Compose smoke test itself runs only on a device/emulator.
+
 ## Tech Stack
 
 | Layer | Technology |
 |---|---|
-| Language | Kotlin 2.2 |
-| UI | Jetpack Compose + Material 3 + Navigation Compose |
+| Language | Kotlin 2.5.0 |
+| UI | Jetpack Compose (BOM 2026.12.00) + Material 3 + Navigation Compose |
 | Architecture | MVVM with manual DI (ServiceLocator) |
 | Async | Kotlin Coroutines + Flow |
-| Networking | OkHttp (blocklist downloads), `DatagramSocket` (DNS queries) |
+| Networking | OkHttp 5.5.1 (blocklist downloads), `DatagramSocket` (DNS queries) |
 | Persistence | DataStore Preferences (server/filter settings), file cache (blocklists, 24h freshness window) |
 | Background | Foreground `VpnService` + `AlarmManager` blocklist refresh |
-| Build | Gradle 9.9.3 + AGP 9.2 + Kotlin DSL |
+| Build | Gradle 9.9.3 + AGP 9.5.3 + Kotlin DSL |
 
 ## Architecture
 

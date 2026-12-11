@@ -8,14 +8,19 @@ package com.deatrg.dnsfilter.data.remote
  * stale (RFC 8767) while a background refresh runs, so network transitions
  * don't cause a cold-start storm.
  *
- * Entries keep their original insertion time so cache hits return remaining TTLs.
+ * Both entry count and total response bytes are bounded. The byte accounting
+ * covers the owned response snapshots (keys are bounded separately by the LRU).
  */
 internal class DnsResponseCache(
     private val maxEntries: Int,
-    private val nowMs: () -> Long
+    private val nowMs: () -> Long,
+    private val maxBytes: Int = DEFAULT_MAX_BYTES,
+    private val maxEntryBytes: Int = DEFAULT_MAX_ENTRY_BYTES
 ) {
     init {
         require(maxEntries > 0) { "maxEntries must be positive" }
+        require(maxBytes > 0) { "maxBytes must be positive" }
+        require(maxEntryBytes > 0) { "maxEntryBytes must be positive" }
     }
 
     internal enum class EntryKind {
@@ -42,17 +47,16 @@ internal class DnsResponseCache(
     )
 
     private companion object {
+        const val DEFAULT_MAX_BYTES = 16 * 1024 * 1024
+        const val DEFAULT_MAX_ENTRY_BYTES = 64 * 1024
         /** Bound the RFC 9520 marker map; expired rows are pruned on pressure. */
         private const val MAX_SERVFAIL_MARKERS = 2048
     }
 
     private val lock = Any()
     private var generation = 0L
-    private val entries = object : LinkedHashMap<String, Entry>(maxEntries, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?): Boolean {
-            return size > maxEntries
-        }
-    }
+    private var responseBytes = 0
+    private val entries = LinkedHashMap<String, Entry>(maxEntries, 0.75f, true)
 
     /** Short-lived upstream-failure markers (RFC 9520): key -> expiresAtMs. */
     private val servfailMarkers = mutableMapOf<String, Long>()
@@ -77,11 +81,7 @@ internal class DnsResponseCache(
         freshHitLocked(entry, now)
     }
 
-    /**
-     * Returns a fresh hit, or if expired within [maxStaleMs], a stale hit
-     * (RFC 8767) in a SINGLE lock acquisition. Returns null on miss or when
-     * expired beyond [maxStaleMs] (which evicts the entry).
-     */
+    /** Returns a fresh hit, or an expired entry inside [maxStaleMs], in one lock. */
     fun getOrStale(key: String, maxStaleMs: Long): Hit? = synchronized(lock) {
         val entry = entries[key] ?: return@synchronized null
         val now = nowMs()
@@ -92,11 +92,7 @@ internal class DnsResponseCache(
         staleHitLocked(key, entry, now, maxStaleMs)
     }
 
-    /**
-     * Returns the entry even after expiry, as long as it expired less than
-     * [maxStaleMs] ago. Returns null for fresh entries (use [get]) and for
-     * entries beyond the stale window (which are evicted).
-     */
+    /** Returns only an expired entry inside [maxStaleMs]; older entries are evicted. */
     fun getStale(key: String, maxStaleMs: Long): Hit? = synchronized(lock) {
         val entry = entries[key] ?: return@synchronized null
         val now = nowMs()
@@ -116,7 +112,7 @@ internal class DnsResponseCache(
     /** Must be called with [lock] held. Evicts entries outside the stale window. */
     private fun staleHitLocked(key: String, entry: Entry, now: Long, maxStaleMs: Long): Hit? {
         if (now - entry.expiresAtMs > maxStaleMs) {
-            entries.remove(key)
+            removeEntryLocked(key, entry)
             return null
         }
         return Hit(
@@ -127,11 +123,6 @@ internal class DnsResponseCache(
         )
     }
 
-    /**
-     * Unbound-style prefetch hint: a hot entry (3+ hits) whose remaining TTL is
-     * below 10% should be refreshed in the background while serving from cache.
-     * 仅测试/诊断使用：热路径上的判定已并入 [get] 同一把锁内（[Hit.prefetch]）。
-     */
     fun prefetchHint(key: String): Boolean = synchronized(lock) {
         val entry = entries[key] ?: return@synchronized false
         prefetchConditionLocked(entry, nowMs())
@@ -158,11 +149,7 @@ internal class DnsResponseCache(
         expectedGeneration: Long
     ): Boolean = putSnapshot(key, response, ttlSeconds, expectedGeneration, EntryKind.NEGATIVE)
 
-    /**
-     * Snapshots [response] OUTSIDE the lock: the memcpy must not lengthen the
-     * critical section shared with reader-thread hit lookups. The generation
-     * check still happens inside the lock.
-     */
+    /** Snapshot outside the lock so the reader-path critical section stays short. */
     private fun putSnapshot(
         key: String,
         response: ByteArray,
@@ -170,6 +157,7 @@ internal class DnsResponseCache(
         expectedGeneration: Long,
         kind: EntryKind
     ): Boolean {
+        if (ttlSeconds <= 0 || response.size > maxEntryBytes || response.size > maxBytes) return false
         val snapshot = response.copyOf()
         return synchronized(lock) {
             putLocked(key, snapshot, ttlSeconds, expectedGeneration, kind)
@@ -185,25 +173,53 @@ internal class DnsResponseCache(
         kind: EntryKind
     ): Boolean {
         if (ttlSeconds <= 0 || generation != expectedGeneration) return false
+        // Replacement must never transiently double-account the old payload.
+        entries.remove(key)?.let { responseBytes -= it.response.size }
         val now = nowMs()
         val ttlMs = ttlSeconds.coerceAtMost(Long.MAX_VALUE / 1000L) * 1000L
         entries[key] = Entry(
             response = response,
             storedAtMs = now,
-            expiresAtMs = now + ttlMs,
+            expiresAtMs = if (Long.MAX_VALUE - now < ttlMs) Long.MAX_VALUE else now + ttlMs,
             kind = kind,
             originalTtlMs = ttlMs,
             hits = 0L
         )
+        responseBytes += response.size
+        evictToLimitsLocked()
         return true
+    }
+
+    /** LinkedHashMap is access-ordered, so the iterator head is always the LRU row. */
+    private fun evictToLimitsLocked() {
+        val iterator = entries.entries.iterator()
+        while (iterator.hasNext() && (entries.size > maxEntries || responseBytes > maxBytes)) {
+            val item = iterator.next()
+            responseBytes -= item.value.response.size
+            iterator.remove()
+        }
+    }
+
+    private fun removeEntryLocked(key: String, expected: Entry) {
+        // Access-order lookups already returned this exact row; remove only it.
+        if (entries[key] === expected) {
+            entries.remove(key)
+            responseBytes -= expected.response.size
+        }
     }
 
     fun putServfail(key: String, ttlSeconds: Long) = synchronized(lock) {
         if (ttlSeconds <= 0) return@synchronized
         val now = nowMs()
-        servfailMarkers[key] = now + ttlSeconds.coerceAtMost(Long.MAX_VALUE / 1000L) * 1000L
+        val ttlMs = ttlSeconds.coerceAtMost(Long.MAX_VALUE / 1000L) * 1000L
+        servfailMarkers[key] = if (Long.MAX_VALUE - now < ttlMs) Long.MAX_VALUE else now + ttlMs
         if (servfailMarkers.size > MAX_SERVFAIL_MARKERS) {
             servfailMarkers.entries.removeIf { now >= it.value }
+            // Even a burst of entirely fresh markers must remain bounded.
+            val iterator = servfailMarkers.entries.iterator()
+            while (servfailMarkers.size > MAX_SERVFAIL_MARKERS && iterator.hasNext()) {
+                iterator.next().let { iterator.remove() }
+            }
         }
     }
 
@@ -216,11 +232,23 @@ internal class DnsResponseCache(
         true
     }
 
+    /** Reject late writes from an older network while retaining every cached entry. */
+    fun advanceGeneration() = synchronized(lock) {
+        generation++
+    }
+
+    /** Network transition: forget upstream failures but retain positive/negative stale data. */
+    fun clearServfailMarkers() = synchronized(lock) {
+        servfailMarkers.clear()
+    }
+
     fun clear() = synchronized(lock) {
         generation++
         entries.clear()
+        responseBytes = 0
         servfailMarkers.clear()
     }
 
     internal fun size(): Int = synchronized(lock) { entries.size }
+    internal fun totalBytes(): Int = synchronized(lock) { responseBytes }
 }

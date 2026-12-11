@@ -3,24 +3,36 @@ package com.deatrg.dnsfilter.data.local
 import android.content.Context
 import com.deatrg.dnsfilter.AppLog
 import com.deatrg.dnsfilter.domain.model.FilterList
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
-import java.io.BufferedWriter
 import java.io.File
-import java.io.FileReader
-import java.io.FileWriter
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.TimeUnit
 
 /**
- * Blocklist 本地缓存管理器
- * 将下载的过滤规则持久化到磁盘，避免每次启动都重新下载
+ * Blocklist 本地缓存管理器。
  *
- * 缓存文件与元数据均按 filterList.id 做 key，保证编辑 URL 后元数据一致。
+ * 二进制文件与元数据的每次变更都在同一互斥锁内完成，并先写同目录临时文件，
+ * 再以 REPLACE_EXISTING 原子替换。任何持久化失败都会抛给调用方，绝不把仅下载成功
+ * 误报为完整刷新成功。
  */
-class BlocklistCacheManager(private val context: Context) {
+class BlocklistCacheManager(
+    private val context: Context,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val clock: () -> Long = System::currentTimeMillis
+) {
 
     companion object {
         private const val TAG = "BlocklistCache"
@@ -28,32 +40,24 @@ class BlocklistCacheManager(private val context: Context) {
         private const val META_FILE = "cache_meta.json"
         private const val CACHE_BIN_SUFFIX = ".bin"
         private const val TMP_SUFFIX = ".tmp"
-        private const val UPDATE_INTERVAL_HOURS = 24L // Cache freshness window; manual refresh bypasses this.
+        private const val UPDATE_INTERVAL_HOURS = 24L
 
         internal const val BIN_MAGIC = 0x444E5342 // "DNSB"
         internal const val BIN_VERSION = 1
         internal const val BIN_MAX_DOMAINS = 2_000_000
         internal const val BIN_MAX_DOMAIN_BYTES = 256
 
-        internal fun cacheBinFileName(filterListId: String): String {
-            return "$filterListId$CACHE_BIN_SUFFIX"
-        }
+        internal fun cacheBinFileName(filterListId: String): String = "$filterListId$CACHE_BIN_SUFFIX"
+        internal fun cacheBinTmpFileName(filterListId: String): String =
+            "$filterListId$CACHE_BIN_SUFFIX$TMP_SUFFIX"
 
-        internal fun cacheBinTmpFileName(filterListId: String): String {
-            return "${filterListId}$CACHE_BIN_SUFFIX$TMP_SUFFIX"
-        }
-
-        /**
-         * 紧凑二进制格式：MAGIC u32 | VERSION u32 | COUNT u32 | 条目…。
-         * 每条目：LEN u32 + UTF-8 bytes。纯函数，便于单测与发版校验。
-         */
+        /** MAGIC u32 | VERSION u32 | COUNT u32 | (LEN u32 + UTF-8 bytes)…。 */
         internal fun encodeBlocklistBinary(domains: Set<String>): ByteArray {
             val out = java.io.ByteArrayOutputStream(domains.size.coerceAtMost(1 shl 20) * 24 + 12)
             writeBlocklistBinary(out, domains)
             return out.toByteArray()
         }
 
-        /** 流式写入：大列表直接落盘，不再先在内存拼出完整 ByteArray。 */
         internal fun writeBlocklistBinary(out: java.io.OutputStream, domains: Set<String>) {
             val data = java.io.DataOutputStream(out)
             data.writeInt(BIN_MAGIC)
@@ -67,16 +71,21 @@ class BlocklistCacheManager(private val context: Context) {
             data.flush()
         }
 
-        /**
-         * 解析二进制缓存；MAGIC/VERSION/长度任一非法即返回 null，
-         * 调用方回退到文本缓存。
-         */
+        private fun validateDomainsForSave(domains: Set<String>) {
+            if (domains.size > BIN_MAX_DOMAINS) throw IOException("Too many blocklist domains")
+            domains.forEach { domain ->
+                val bytes = domain.toByteArray(Charsets.UTF_8)
+                if (bytes.isEmpty() || bytes.size > BIN_MAX_DOMAIN_BYTES) {
+                    throw IOException("Invalid blocklist domain length")
+                }
+            }
+        }
+
         internal fun decodeBlocklistBinary(bytes: ByteArray): Set<String>? =
             decodeBlocklistBinary(java.io.ByteArrayInputStream(bytes))
 
-        /** 流式解析：不要求先把整个缓存文件读进内存。 */
         internal fun decodeBlocklistBinary(input: java.io.InputStream): Set<String>? {
-            try {
+            return try {
                 val data = java.io.DataInputStream(input)
                 if (data.readInt() != BIN_MAGIC) return null
                 if (data.readInt() != BIN_VERSION) return null
@@ -92,16 +101,13 @@ class BlocklistCacheManager(private val context: Context) {
                     if (domain.isEmpty()) return null
                     domains.add(domain)
                 }
-                // 尾部有多余字节视为损坏，避免半截写入被误用。
-                // 用 read() 探测而非 available()，文件流下同样可靠。
                 if (data.read() != -1) return null
-                return domains
+                domains
             } catch (_: Exception) {
-                return null
+                null
             }
         }
 
-        // 缓存元数据（etag/lastModified 为 HTTP 验证器，供条件请求使用）
         private data class CacheMeta(
             val id: String,
             val url: String,
@@ -110,191 +116,181 @@ class BlocklistCacheManager(private val context: Context) {
             val etag: String? = null,
             val lastModified: String? = null
         )
+
+        /** 同目录替换，不采用 delete-first，避免失败时丢掉最后一份有效缓存。 */
+        private fun replaceFile(tmp: File, target: File) {
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
     }
 
     private val cacheDir: File by lazy {
         File(context.cacheDir, CACHE_DIR).apply {
-            if (!exists()) mkdirs()
+            if (!exists() && !mkdirs() && !exists()) {
+                throw IOException("Unable to create blocklist cache directory")
+            }
         }
     }
     private val metaLock = Any()
+    private val cacheMutationMutex = Mutex()
+
     @Volatile
     private var metaCache: MutableMap<String, CacheMeta>? = null
 
-    private fun getCacheBinFile(filterListId: String): File {
-        return File(cacheDir, cacheBinFileName(filterListId))
-    }
+    private fun getCacheBinFile(filterListId: String): File = File(cacheDir, cacheBinFileName(filterListId))
 
-    /**
-     * 保存 blocklist 到缓存：只写二进制格式。
-     * 先写临时文件再原子 rename，避免写一半崩溃留下损坏的缓存。
-     * [etag]/[lastModified] 来自下载响应的验证器头，供下次条件请求使用。
-     */
     suspend fun saveBlocklist(
         filterList: FilterList,
         domains: Set<String>,
         etag: String? = null,
         lastModified: String? = null
-    ) = withContext(Dispatchers.IO) {
-        val target = getCacheBinFile(filterList.id)
-        val tmp = File(cacheDir, cacheBinTmpFileName(filterList.id))
-        try {
-            tmp.outputStream().use { out -> writeBlocklistBinary(out, domains) }
-            if (!tmp.renameTo(target)) {
-                // 某些文件系统上 rename 不能覆盖已存在的文件
-                if (target.exists() && !target.delete()) {
-                    throw IOException("Failed to delete old binary cache ${target.name}")
+    ) = withContext(ioDispatcher) {
+        cacheMutationMutex.withLock {
+            val target = getCacheBinFile(filterList.id)
+            val tmp = File(cacheDir, cacheBinTmpFileName(filterList.id))
+            try {
+                validateDomainsForSave(domains)
+                FileOutputStream(tmp).use { out ->
+                    writeBlocklistBinary(out, domains)
+                    out.fd.sync()
                 }
-                if (!tmp.renameTo(target)) {
-                    throw IOException("Failed to rename binary cache ${tmp.name}")
-                }
+                replaceFile(tmp, target)
+                updateMetaLocked(filterList, domains.size, etag, lastModified)
+            } catch (e: Exception) {
+                AppLog.e(TAG, e) { "Failed to save blocklist cache for ${filterList.name}" }
+                throw e
+            } finally {
+                if (tmp.exists()) tmp.delete()
             }
-
-            // 更新元数据
-            updateMeta(filterList, domains.size, etag, lastModified)
-        } catch (e: Exception) {
-            tmp.delete()
-            AppLog.e(TAG, e) { "Failed to save blocklist cache for ${filterList.name}" }
         }
     }
 
-    /**
-     * 条件请求头：有 ETag 用 If-None-Match，否则有 Last-Modified 用 If-Modified-Since。
-     * 两者皆无（或无元数据）返回 null，走无条件 GET。
-     */
+    /** 只有 URL 仍与元数据一致时才复用该 URL 的 HTTP 验证器。 */
     fun getConditionalHeaders(filterList: FilterList): Map<String, String>? {
         val meta = getMetaCompat(filterList) ?: return null
-        val etag = meta.etag
-        if (!etag.isNullOrEmpty()) return mapOf("If-None-Match" to etag)
-        val lastModified = meta.lastModified
-        if (!lastModified.isNullOrEmpty()) return mapOf("If-Modified-Since" to lastModified)
+        meta.etag?.takeIf { it.isNotEmpty() }?.let { return mapOf("If-None-Match" to it) }
+        meta.lastModified?.takeIf { it.isNotEmpty() }?.let {
+            return mapOf("If-Modified-Since" to it)
+        }
         return null
     }
 
-    /**
-     * 服务器 304 确认内容未变：只刷新时间戳（保留验证器与 domainCount），
-     * 不重新解析、不重写数据文件。
-     */
-    /** [etag]/[lastModified] 可传入 304 响应携带的新验证器，缺省保留既有值。 */
-    fun markCacheFresh(filterList: FilterList, etag: String? = null, lastModified: String? = null) {
-        val existing = getMetaCompat(filterList)
-        updateMeta(
-            filterList,
-            domainCount = existing?.domainCount ?: 0,
-            etag = etag?.takeIf { it.isNotEmpty() } ?: existing?.etag,
-            lastModified = lastModified?.takeIf { it.isNotEmpty() } ?: existing?.lastModified
-        )
+    suspend fun markCacheFresh(
+        filterList: FilterList,
+        domainCount: Int,
+        etag: String? = null,
+        lastModified: String? = null
+    ) = withContext(ioDispatcher) {
+        cacheMutationMutex.withLock {
+            val existing = getMetaCompat(filterList)
+            updateMetaLocked(
+                filterList,
+                domainCount = existing?.domainCount ?: domainCount,
+                etag = etag?.takeIf { it.isNotEmpty() } ?: existing?.etag,
+                lastModified = lastModified?.takeIf { it.isNotEmpty() } ?: existing?.lastModified
+            )
+        }
     }
 
-    /**
-     * 从缓存加载 blocklist：只读二进制。缺失或损坏时返回 null，
-     * 调用方按无缓存处理并重新下载。
-     */
-    suspend fun loadBlocklist(filterList: FilterList): Set<String>? = withContext(Dispatchers.IO) {
+    suspend fun loadBlocklist(filterList: FilterList): Set<String>? = withContext(ioDispatcher) {
         loadBlocklistBinary(filterList)
     }
 
     private fun loadBlocklistBinary(filterList: FilterList): Set<String>? {
         val binFile = getCacheBinFile(filterList.id)
-        if (!binFile.exists()) return null
+        if (!binFile.isFile) return null
         return try {
-            binFile.inputStream().buffered().use { input ->
-                decodeBlocklistBinary(input)
-            }
+            FileInputStream(binFile).buffered().use { input -> decodeBlocklistBinary(input) }
         } catch (e: Exception) {
             AppLog.w(TAG) { "Binary cache unreadable for ${filterList.name}" }
             null
         }
     }
 
-    /**
-     * 检查是否有缓存
-     */
-    fun hasCache(filterList: FilterList): Boolean {
-        return getCacheBinFile(filterList.id).exists()
-    }
+    fun hasCache(filterList: FilterList): Boolean = getCacheBinFile(filterList.id).isFile
 
-    /**
-     * 检查缓存是否需要更新
-     */
+    /** 未来时间戳说明时钟或元数据异常，必须重新验证而不是长期信任缓存。 */
     fun needsUpdate(filterList: FilterList): Boolean {
-        val meta = getMetaCompat(filterList)
-        if (meta == null) return true
-
-        val hoursSinceUpdate = (System.currentTimeMillis() - meta.lastUpdated) / TimeUnit.HOURS.toMillis(1)
-        return hoursSinceUpdate >= UPDATE_INTERVAL_HOURS
+        val meta = getMetaCompat(filterList) ?: return true
+        val now = clock()
+        if (meta.lastUpdated > now) return true
+        return now - meta.lastUpdated >= TimeUnit.HOURS.toMillis(UPDATE_INTERVAL_HOURS)
     }
 
-    /**
-     * 获取指定列表的最后更新时间
-     */
-    fun getLastUpdated(filterList: FilterList): Long? {
-        return getMetaCompat(filterList)?.lastUpdated
+    fun getLastUpdated(filterList: FilterList): Long? = getMetaCompat(filterList)?.lastUpdated
+
+    suspend fun clearCache(filterList: FilterList) = withContext(ioDispatcher) {
+        cacheMutationMutex.withLock {
+            // 先可靠提交元数据删除，再删数据；元数据失败时保留最后可用缓存。
+            removeMetaLocked(filterList)
+            val binary = getCacheBinFile(filterList.id)
+            if (binary.exists() && !binary.delete()) {
+                throw IOException("Failed to delete binary cache ${binary.name}")
+            }
+        }
     }
 
-    /**
-     * 清除指定 blocklist 的缓存
-     */
-    suspend fun clearCache(filterList: FilterList) = withContext(Dispatchers.IO) {
-        getCacheBinFile(filterList.id).delete()
-        removeMeta(filterList)
-    }
-
-    private fun updateMeta(
+    /** 调用方必须持有 cacheMutationMutex。磁盘提交成功后才更新内存快照。 */
+    private fun updateMetaLocked(
         filterList: FilterList,
         domainCount: Int,
         etag: String? = null,
         lastModified: String? = null
     ) {
-        val snapshot = synchronized(metaLock) {
-            val metaMap = getOrLoadMetaCache()
-            metaMap[filterList.id] = CacheMeta(
+        val updated = synchronized(metaLock) {
+            val current = getOrLoadMetaCache().toMap()
+            current + (filterList.id to CacheMeta(
                 id = filterList.id,
                 url = filterList.url,
-                lastUpdated = System.currentTimeMillis(),
+                lastUpdated = clock(),
                 domainCount = domainCount,
                 etag = etag,
                 lastModified = lastModified
-            )
-            // 清理 3.0.2 之前按 URL 做 key 的遗留条目
-            metaMap.remove(filterList.url)
-            metaMap.toMap()
-        }
-        saveAllMeta(snapshot)
+            ))
+        }.filterKeys { it != filterList.url || it == filterList.id }
+
+        saveAllMeta(updated)
+        synchronized(metaLock) { metaCache = updated.toMutableMap() }
     }
 
-    private fun getMeta(id: String): CacheMeta? {
-        return synchronized(metaLock) {
-            getOrLoadMetaCache()[id]
-        }
-    }
+    private fun getMeta(id: String): CacheMeta? = synchronized(metaLock) { getOrLoadMetaCache()[id] }
 
     /**
-     * 兼容历史数据：3.0.2 之前元数据以 URL 为 key，之后改为 id。
-     * 升级用户磁盘上的旧 meta 只有 URL 键，按 id 查不到时回退 URL。
+     * id 与旧版 URL-key 条目都必须校验 meta.url。编辑 URL 后，旧 ETag/Last-Modified
+     * 和旧 fresh 时间均不再适用于新地址。
      */
     private fun getMetaCompat(filterList: FilterList): CacheMeta? {
-        return getMeta(filterList.id) ?: getMeta(filterList.url)
+        val byId = getMeta(filterList.id)?.takeIf { it.url == filterList.url }
+        if (byId != null) return byId
+        return getMeta(filterList.url)?.takeIf { it.url == filterList.url }
     }
 
-    private fun removeMeta(filterList: FilterList) {
-        val snapshot = synchronized(metaLock) {
-            val metaMap = getOrLoadMetaCache()
-            metaMap.remove(filterList.id)
-            metaMap.remove(filterList.url)
-            metaMap.toMap()
+    /** 调用方必须持有 cacheMutationMutex。 */
+    private fun removeMetaLocked(filterList: FilterList) {
+        val updated = synchronized(metaLock) {
+            getOrLoadMetaCache().toMutableMap().apply {
+                remove(filterList.id)
+                remove(filterList.url)
+            }.toMap()
         }
-        saveAllMeta(snapshot)
+        saveAllMeta(updated)
+        synchronized(metaLock) { metaCache = updated.toMutableMap() }
     }
 
     private fun loadAllMetaFromDisk(): Map<String, CacheMeta> {
         val metaFile = File(cacheDir, META_FILE)
         if (!metaFile.exists()) return emptyMap()
-
         return try {
-            BufferedReader(FileReader(metaFile)).use { reader ->
-                val json = reader.readText()
-                parseMetaJson(json)
+            BufferedReader(InputStreamReader(FileInputStream(metaFile), Charsets.UTF_8)).use { reader ->
+                parseMetaJson(reader.readText())
             }
         } catch (e: Exception) {
             AppLog.w(TAG) { "Failed to load cache meta: ${e.message}" }
@@ -303,33 +299,29 @@ class BlocklistCacheManager(private val context: Context) {
     }
 
     private fun getOrLoadMetaCache(): MutableMap<String, CacheMeta> {
-        val cached = metaCache
-        if (cached != null) {
-            return cached
-        }
+        metaCache?.let { return it }
         val loaded = loadAllMetaFromDisk().toMutableMap()
         metaCache = loaded
         return loaded
     }
 
+    /** 失败直接向上传播；调用方据此将对应列表标记为本次刷新失败。 */
     private fun saveAllMeta(metaMap: Map<String, CacheMeta>) {
         val tmp = File(cacheDir, "$META_FILE$TMP_SUFFIX")
         try {
-            BufferedWriter(FileWriter(tmp)).use { writer ->
-                writer.write(metaMapToJson(metaMap))
-            }
-            val target = File(cacheDir, META_FILE)
-            if (!tmp.renameTo(target)) {
-                if (target.exists() && !target.delete()) {
-                    throw IOException("Failed to delete old meta file")
-                }
-                if (!tmp.renameTo(target)) {
-                    throw IOException("Failed to rename meta file")
+            FileOutputStream(tmp).use { out ->
+                OutputStreamWriter(out, Charsets.UTF_8).buffered().use { writer ->
+                    writer.write(metaMapToJson(metaMap))
+                    writer.flush()
+                    out.fd.sync()
                 }
             }
+            replaceFile(tmp, File(cacheDir, META_FILE))
         } catch (e: Exception) {
-            tmp.delete()
             AppLog.e(TAG, e) { "Failed to save cache meta" }
+            throw e
+        } finally {
+            if (tmp.exists()) tmp.delete()
         }
     }
 
@@ -338,15 +330,19 @@ class BlocklistCacheManager(private val context: Context) {
         try {
             val obj = JSONObject(json)
             obj.keys().forEach { id ->
-                val metaObj = obj.getJSONObject(id)
-                map[id] = CacheMeta(
-                    id = id,
-                    url = metaObj.optString("url"),
-                    lastUpdated = metaObj.getLong("lastUpdated"),
-                    domainCount = metaObj.optInt("domainCount"),
-                    etag = metaObj.optString("etag").ifEmpty { null },
-                    lastModified = metaObj.optString("lastModified").ifEmpty { null }
-                )
+                try {
+                    val metaObj = obj.getJSONObject(id)
+                    map[id] = CacheMeta(
+                        id = id,
+                        url = metaObj.optString("url"),
+                        lastUpdated = metaObj.getLong("lastUpdated"),
+                        domainCount = metaObj.optInt("domainCount"),
+                        etag = metaObj.optString("etag").ifEmpty { null },
+                        lastModified = metaObj.optString("lastModified").ifEmpty { null }
+                    )
+                } catch (e: Exception) {
+                    AppLog.w(TAG) { "Ignoring malformed cache metadata for $id: ${e.message}" }
+                }
             }
         } catch (e: Exception) {
             AppLog.w(TAG) { "Failed to parse cache meta: ${e.message}" }

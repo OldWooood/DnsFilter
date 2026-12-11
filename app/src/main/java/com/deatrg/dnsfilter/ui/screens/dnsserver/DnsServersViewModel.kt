@@ -19,6 +19,14 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.util.UUID
 
+/** DNS 服务器操作错误仅传递类型，具体本地化文案由 UI 资源映射。 */
+sealed interface DnsServerError {
+    data object AddFailed : DnsServerError
+    data object UpdateFailed : DnsServerError
+    data object DeleteFailed : DnsServerError
+    data object ResetFailed : DnsServerError
+}
+
 class DnsServersViewModel(
     private val repository: DnsServerRepository
 ) : ViewModel() {
@@ -27,11 +35,11 @@ class DnsServersViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     // 操作失败事件（缓冲 Channel：无收集者时不丢，界面恢复后仍能消费并提示）。
-    private val _errors = Channel<String>(Channel.BUFFERED)
-    val errors: Flow<String> = _errors.receiveAsFlow()
+    private val _errors = Channel<DnsServerError>(Channel.BUFFERED)
+    val errors: Flow<DnsServerError> = _errors.receiveAsFlow()
 
     fun addServer(name: String, address: String) {
-        launchOperation {
+        launchOperation(DnsServerError.AddFailed) {
             val server = DnsServer(
                 id = UUID.randomUUID().toString(),
                 name = name,
@@ -43,24 +51,24 @@ class DnsServersViewModel(
     }
 
     fun toggleServer(server: DnsServer) {
-        launchOperation {
+        launchOperation(DnsServerError.UpdateFailed) {
             repository.updateDnsServer(server.copy(isEnabled = !server.isEnabled))
         }
     }
 
     fun deleteServer(serverId: String) {
-        launchOperation {
+        launchOperation(DnsServerError.DeleteFailed) {
             repository.deleteDnsServer(serverId)
         }
     }
 
     fun resetToDefaults() {
-        launchOperation {
+        launchOperation(DnsServerError.ResetFailed) {
             repository.resetToDefaults()
         }
     }
 
-    private fun launchOperation(block: suspend () -> Unit) {
+    private fun launchOperation(error: DnsServerError, block: suspend () -> Unit) {
         viewModelScope.launch {
             try {
                 block()
@@ -68,7 +76,7 @@ class DnsServersViewModel(
                 throw e
             } catch (e: Exception) {
                 AppLog.e(TAG, e) { "DNS server operation failed" }
-                _errors.trySend(e.message ?: "Operation failed")
+                _errors.trySend(error)
             }
         }
     }
