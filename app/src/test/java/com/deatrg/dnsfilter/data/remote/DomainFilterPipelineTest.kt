@@ -103,6 +103,93 @@ class DomainFilterPipelineTest {
     }
 
     @Test
+    fun mergedCapExcludesWholeSourceInsteadOfPublishingEmpty() = runBlocking {
+        val first = filterList("/first").copy(id = "list-a")
+        val second = filterList("/second").copy(id = "list-b")
+        seedCache(first, (0 until 100).map { "a$it.example.com" }.toSet())
+        seedCache(second, (0 until 100).map { "b$it.example.com" }.toSet())
+        val filter = newFilter(maxMergedDomains = 150)
+        filter.updateFilterListsToLoad(listOf(first, second))
+
+        val result = filter.loadFilterLists()
+
+        // 总量超限时整表排除一个源并记失败，其余源正常发布，而不是发布空集。
+        assertTrue(result.hasUsableData)
+        assertFalse(result.allListsRefreshed)
+        assertEquals(1, result.failedListIds.size)
+        assertEquals(100, filter.filterListCount.value)
+        assertTrue(filter.isLoaded.value)
+        assertTrue(
+            filter.isDomainBlocked("a0.example.com") xor filter.isDomainBlocked("b0.example.com")
+        )
+    }
+
+    @Test
+    fun htmlResponseIsRejectedAndOldCacheRetained() = runBlocking {
+        val list = filterList("/hosts")
+        seedCache(list, setOf("cached.example"))
+        httpServer.handler = { exchange, _ ->
+            exchange.responseHeaders.add("Content-Type", "text/html")
+            exchange.respondText("<html><body>portal.example.com</body></html>")
+        }
+        val filter = newFilter()
+        filter.updateFilterListsToLoad(listOf(list))
+
+        val result = filter.loadFilterLists(forceReload = true)
+
+        assertTrue(result.hasUsableData)
+        assertFalse(result.allListsRefreshed)
+        assertEquals(setOf(list.id), result.failedListIds)
+        assertTrue(filter.isDomainBlocked("cached.example"))
+    }
+
+    @Test
+    fun emptyResponseIsRejectedAndOldCacheRetained() = runBlocking {
+        val list = filterList("/hosts")
+        seedCache(list, setOf("cached.example"))
+        httpServer.handler = { exchange, _ -> exchange.respondText("") }
+        val filter = newFilter()
+        filter.updateFilterListsToLoad(listOf(list))
+
+        val result = filter.loadFilterLists(forceReload = true)
+
+        assertTrue(result.hasUsableData)
+        assertFalse(result.allListsRefreshed)
+        assertTrue(filter.isDomainBlocked("cached.example"))
+    }
+
+    @Test
+    fun overlongLinesAreSkippedWithoutRejectingList() = runBlocking {
+        val list = filterList("/hosts")
+        val longLine = "a".repeat(17_000) + ".example.com"
+        val longDomainLine = "0.0.0.0 " + "b".repeat(300) + ".example.com"
+        httpServer.handler = { exchange, _ ->
+            exchange.respondText("$longLine\n$longDomainLine\nvalid.example\n")
+        }
+        val filter = newFilter()
+        filter.updateFilterListsToLoad(listOf(list))
+
+        val result = filter.loadFilterLists()
+
+        assertTrue(result.allListsRefreshed)
+        assertTrue(filter.isDomainBlocked("valid.example"))
+        assertEquals(1, filter.filterListCount.value)
+    }
+
+    @Test
+    fun rulesSnapshotMatchesPublishedVersionAndSet() = runBlocking {
+        val list = filterList("/hosts")
+        seedCache(list, setOf("old.example"))
+        val filter = newFilter()
+        filter.setFilterLists(listOf(list))
+
+        val snapshot = filter.rulesSnapshot()
+
+        assertEquals(filter.rulesVersion.value, snapshot.version)
+        assertTrue(snapshot.blockedDomains.contains("old.example"))
+    }
+
+    @Test
     fun concurrentLoadsShareOneInFlightResult() = runBlocking {
         val list = filterList("/slow")
         val entered = CountDownLatch(1)
@@ -238,12 +325,17 @@ class DomainFilterPipelineTest {
         assertTrue(filter.isDomainBlocked("downloaded.example"))
     }
 
-    private fun newFilter(): DomainFilter {
+    private fun newFilter(
+        maxDownloadDomains: Int = 500_000,
+        maxMergedDomains: Int = 500_000
+    ): DomainFilter {
         return DomainFilter(
             context = TestContext(cacheRoot),
             okHttpClient = OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).build(),
             ioDispatcher = Dispatchers.IO,
-            refreshTimeoutMillis = 5_000L
+            refreshTimeoutMillis = 5_000L,
+            maxDownloadDomains = maxDownloadDomains,
+            maxMergedDomains = maxMergedDomains
         ).also { filter ->
             // 各测试随后可按需覆盖配置；默认配置不主动发请求。
             filter.updateFilterListsToLoad(emptyList())

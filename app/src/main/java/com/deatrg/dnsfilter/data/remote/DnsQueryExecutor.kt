@@ -1,5 +1,6 @@
 package com.deatrg.dnsfilter.data.remote
 
+import android.os.SystemClock
 import com.deatrg.dnsfilter.AppLog
 import com.deatrg.dnsfilter.domain.model.DnsServer
 import kotlinx.coroutines.CancellationException
@@ -35,7 +36,10 @@ import java.util.concurrent.TimeoutException
 class DnsQueryExecutor(
     private val socketProtector: ((DatagramSocket) -> Unit)? = null,
     private val tcpSocketProtector: ((Socket) -> Unit)? = null,
-    private val monotonicClock: () -> Long = { System.nanoTime() / 1_000_000L },
+    // elapsedRealtime (CLOCK_BOOTTIME) includes suspend time, matching DNS TTL
+    // wall-clock semantics; nanoTime (CLOCK_MONOTONIC) would freeze cache ages
+    // while the device is suspended. JVM tests inject their own clock.
+    private val monotonicClock: () -> Long = { SystemClock.elapsedRealtimeNanos() / 1_000_000L },
     private val addressResolver: (String) -> InetAddress = InetAddress::getByName,
     private val resolutionExecutor: ExecutorService = sharedResolutionExecutor,
     cacheMaxEntries: Int = DNS_RESPONSE_CACHE_SIZE,
@@ -376,7 +380,7 @@ class DnsQueryExecutor(
                     repeat((perServer - pool.sockets.size).coerceAtLeast(0)) {
                         if (isShutdown || pool.closed) return@repeat
                         val wrapper = createUdpSocket(pool)
-                        offerUdpSocket(wrapper)
+                        if (!offerUdpSocket(wrapper)) closeUdpSocket(wrapper)
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -482,7 +486,7 @@ class DnsQueryExecutor(
                         // NXDOMAIN may carry CNAMEs. Without authority SOA it is
                         // returned to the client but deliberately not negative-cached.
                         if (canStoreResponse && !dnsResponseHasOpt(responseBytes)) {
-                            extractNegativeTtlSeconds(responseBytes)?.let { negativeTtl ->
+                            boundedNegativeCacheTtlSeconds(responseBytes)?.let { negativeTtl ->
                                 responseCache.putNegative(queryKey, responseBytes, negativeTtl, cacheGeneration)
                             }
                         }
@@ -501,7 +505,9 @@ class DnsQueryExecutor(
             }
 
             servfailFallback?.let { fallback ->
-                if (cacheResults) responseCache.putServfail(queryKey, SERVFAIL_CACHE_TTL_SECONDS)
+                if (cacheResults) {
+                    responseCache.putServfail(queryKey, SERVFAIL_CACHE_TTL_SECONDS, cacheGeneration)
+                }
                 return DnsQueryResult(true, fallback.result.responseBytes, fallback.elapsedMs, null)
             }
             val error = when {
@@ -509,7 +515,9 @@ class DnsQueryExecutor(
                 monotonicNowMs() >= deadlineMs -> "Upstream deadline exceeded"
                 else -> firstError ?: "All DNS queries failed"
             }
-            if (cacheResults && !isShutdown) responseCache.putServfail(queryKey, SERVFAIL_CACHE_TTL_SECONDS)
+            if (cacheResults && !isShutdown) {
+                responseCache.putServfail(queryKey, SERVFAIL_CACHE_TTL_SECONDS, cacheGeneration)
+            }
             return DnsQueryResult(false, null, 0, error)
         } finally {
             legs.forEach { it.cancel() }
@@ -703,6 +711,7 @@ class DnsQueryExecutor(
         if (isShutdown) throw IOException("Executor is shut down")
         val (host, port) = DnsServer.parseAddress(serverAddress)
             ?: throw IllegalArgumentException("Invalid DNS server address: $serverAddress")
+        val generationAtStart = socketGeneration
         val future = resolutionExecutor.submit(Callable {
             ServerEndpoint(addressResolver(host), port)
         })
@@ -717,7 +726,15 @@ class DnsQueryExecutor(
                     if (monotonicNowMs() >= deadlineMs || isShutdown) {
                         throw SocketTimeoutException("DNS resolution timeout")
                     }
-                    return serverEndpoints.putIfAbsent(serverAddress, resolved) ?: resolved
+                    // 代次检查与写入在 poolLock 内原子完成：切网在 poolLock 内清缓存
+                    // 并推进代次，故迟到的旧解析不可能在新网络上复活旧端点。
+                    return synchronized(poolLock) {
+                        if (isShutdown) throw IOException("Executor is shut down")
+                        if (generationAtStart != socketGeneration) {
+                            throw IOException("Network changed during DNS resolution")
+                        }
+                        serverEndpoints.putIfAbsent(serverAddress, resolved) ?: resolved
+                    }
                 } catch (_: TimeoutException) {
                     // Poll cancellation and the unified absolute deadline.
                 }
@@ -749,6 +766,11 @@ class DnsQueryExecutor(
     private fun poolFor(serverAddress: String, endpoint: ServerEndpoint): UdpSocketPool {
         synchronized(poolLock) {
             if (isShutdown) throw IOException("Executor is shut down")
+            // 端点必须仍是缓存中的同一实例：切网/失效后迟到的旧端点不得
+            // 在新代次下新建连接池（其 IP 可能只属于旧网络）。
+            if (serverEndpoints[serverAddress] !== endpoint) {
+                throw IOException("Server endpoint changed")
+            }
             val generation = socketGeneration
             val existing = udpSocketPools[serverAddress]
             if (existing != null &&

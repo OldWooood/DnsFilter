@@ -23,6 +23,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -127,6 +128,11 @@ class DashboardViewModel(
     private val _vpnErrors = Channel<VpnError>(Channel.BUFFERED)
     val vpnErrors: Flow<VpnError> = _vpnErrors.receiveAsFlow()
 
+    // 服务 StartFailed 的唯一上报者是 init 收集器：它转发到 _vpnErrors 并以此信号
+    // 唤醒当前启动等待。无人等待时（系统重启拉起后失败等）也照常上报到缓冲 Channel，
+    // 不会因为“不在 toggle 中”而静默丢弃；等待侧只消费信号、不重复上报。
+    private val _startFailedSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
     // Blocklist 状态
     val isFilterLoaded = filterListRepository.isLoaded
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
@@ -142,6 +148,15 @@ class DashboardViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DnsStatistics())
 
     init {
+        viewModelScope.launch {
+            vpnState.events.collect { event ->
+                if (event is VpnStateHolder.Event.StartFailed) {
+                    _vpnErrors.trySend(VpnError.StartFailed)
+                    _startFailedSignal.tryEmit(Unit)
+                }
+            }
+        }
+
         // 初始化：从本地缓存加载 blocklist（不主动强制刷新）。
         viewModelScope.launch {
             runCatching { filterListRepository.loadFilterLists() }
@@ -211,8 +226,8 @@ class DashboardViewModel(
             when (wait.await()) {
                 VpnWaitResult.Reached -> AppLog.d(TAG) { "VPN started successfully" }
                 VpnWaitResult.StartFailed -> {
+                    // 错误事件已由 init 的全局收集器上报到 _vpnErrors，这里只收尾等待。
                     AppLog.e(TAG) { "VPN service reported start failure" }
-                    _vpnErrors.trySend(VpnError.StartFailed)
                 }
                 VpnWaitResult.TimedOut -> {
                     AppLog.e(TAG) { "VPN start timeout" }
@@ -265,7 +280,7 @@ class DashboardViewModel(
                 }
 
                 val startFailed = async(start = CoroutineStart.UNDISPATCHED) {
-                    vpnState.events.first { it is VpnStateHolder.Event.StartFailed }
+                    _startFailedSignal.first()
                 }
                 try {
                     select {

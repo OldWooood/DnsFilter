@@ -208,7 +208,9 @@ internal class DnsResponseCache(
         }
     }
 
-    fun putServfail(key: String, ttlSeconds: Long) = synchronized(lock) {
+    fun putServfail(key: String, ttlSeconds: Long, expectedGeneration: Long? = null) = synchronized(lock) {
+        // 网络切换后旧查询迟到的失败不得在新网络上复现为标记（与正/负缓存同一代际守卫）。
+        if (expectedGeneration != null && expectedGeneration != generation) return@synchronized
         if (ttlSeconds <= 0) return@synchronized
         val now = nowMs()
         val ttlMs = ttlSeconds.coerceAtMost(Long.MAX_VALUE / 1000L) * 1000L

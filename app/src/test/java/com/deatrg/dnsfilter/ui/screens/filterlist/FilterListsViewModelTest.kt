@@ -132,6 +132,26 @@ class FilterListsViewModelTest {
     }
 
     @Test
+    fun duplicateUrlKeepsDialogOpenForCorrection() = runTest(dispatcher) {
+        val existing = FilterList(
+            id = "l1", name = "Existing", url = "https://example.com/hosts.txt", isEnabled = true
+        )
+        val duplicateRepository = FakeFilterListRepository(initial = listOf(existing))
+        val duplicateViewModel = FilterListsViewModel(duplicateRepository, dispatcher)
+        val collected = async { duplicateViewModel.filterListsUi.first { items -> items.isNotEmpty() } }
+        advanceUntilIdle()
+        collected.await()
+
+        var dialogClosed = false
+        duplicateViewModel.addFilterList("Mine", "https://EXAMPLE.com/hosts.txt") { dialogClosed = true }
+        advanceUntilIdle()
+
+        assertFalse(dialogClosed)
+        assertEquals(null, duplicateRepository.addedList)
+        assertEquals(FilterListUiEvent.DuplicateUrl, duplicateViewModel.events.first())
+    }
+
+    @Test
     fun savedListWithDownloadFailureEmitsExplicitSavedEvent() = runTest(dispatcher) {
         repository.addResult = FilterListOperationResult.SavedWithErrors(
             FilterRefreshResult(false, false, setOf("new-list"))

@@ -82,6 +82,17 @@ class BlocklistUpdateAlarmReceiver : BroadcastReceiver() {
                         AppLog.d(TAG) { "Blocklist cache still fresh; automatic update not needed" }
                         success = true
                     }
+                    onlyIfStale && domainFilter.isLoading.value -> {
+                        // 已有刷新在途：以非强制加载等待同一轮结果即可，不再排第二轮强制下载
+                        // （两轮串行可能超过 10 分钟 WakeLock）。isRefreshDue 的配置同步
+                        // 副作用在加载中会推进代次使在途轮失效，故此处同样跳过。
+                        val result = ServiceLocator.provideFilterListRepository().loadFilterLists()
+                        success = result.allListsRefreshed
+                        AppLog.d(TAG) {
+                            "Automatic blocklist refresh joined in-flight load " +
+                                "(allListsRefreshed=$success hasUsableData=${result.hasUsableData})"
+                        }
+                    }
                     else -> {
                         // 正在刷新时等待同一 single-flight 结果，绝不盲目当成成功。
                         // 有旧缓存可用仍可能需要重试，因此只看 allListsRefreshed。

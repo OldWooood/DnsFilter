@@ -10,6 +10,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -41,7 +42,9 @@ class DomainFilter(
     context: Context,
     private val okHttpClient: OkHttpClient,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val refreshTimeoutMillis: Long = REFRESH_TIMEOUT_MILLIS
+    private val refreshTimeoutMillis: Long = REFRESH_TIMEOUT_MILLIS,
+    private val maxDownloadDomains: Int = MAX_DOWNLOAD_DOMAINS,
+    private val maxMergedDomains: Int = MAX_MERGED_DOMAINS
 ) {
 
     companion object {
@@ -69,11 +72,15 @@ class DomainFilter(
 
     private val configurationLock = Any()
 
-    @Volatile
-    private var filterListsToLoad: List<FilterList> = emptyList()
+    // 列表与代次合为一个不可变快照单次 volatile 读出，避免两次读之间配置变更
+    // 把旧列表配到新代次上（setFilterLists 的发布校验依赖这一配对一致性）。
+    private data class ConfigurationSnapshot(
+        val lists: List<FilterList>,
+        val generation: Long
+    )
 
     @Volatile
-    private var configurationGeneration = 0L
+    private var configuration = ConfigurationSnapshot(emptyList(), 0L)
 
     @Volatile
     private var publishedGeneration: Long? = null
@@ -116,16 +123,15 @@ class DomainFilter(
     /** 更新配置并仅从缓存发布；不清空旧集后再加载，避免零拦截窗口。 */
     suspend fun setFilterLists(filterLists: List<FilterList>) = withContext(ioDispatcher) {
         updateFilterListsToLoad(filterLists)
-        val lists = filterListsToLoad
+        val snapshot = configuration
+        val lists = snapshot.lists
         if (lists.isEmpty()) return@withContext
-        val generation = configurationGeneration
         val merged = collectAndMerge(lists) { list ->
             ListDomains(list.id, cacheManager.loadBlocklist(list), refreshed = true)
         }
-        if (!merged.exceededLimit) {
-            // 配置同步必须发布空结果，以便删除/停用规则立即从内存消失。
-            publishMergedDomains(generation, merged.domains, merged.usableSourceCount)
-        }
+        // 配置同步必须发布本次合并结果（超限的源由 collectAndMerge 整表排除），
+        // 否则删除/停用后旧规则会残留在内存集中。
+        publishMergedDomains(snapshot.generation, merged.domains, merged.usableSourceCount)
     }
 
     /**
@@ -135,12 +141,12 @@ class DomainFilter(
     fun updateFilterListsToLoad(filterLists: List<FilterList>) {
         val enabled = filterLists.filter { it.isEnabled }
         synchronized(configurationLock) {
-            if (filterListsToLoad != enabled) {
-                filterListsToLoad = enabled
-                configurationGeneration++
+            val current = configuration
+            if (current.lists != enabled) {
+                configuration = ConfigurationSnapshot(enabled, current.generation + 1)
             }
             if (enabled.isEmpty()) {
-                publishMergedDomainsLocked(configurationGeneration, emptySet(), usableSourceCount = 0)
+                publishMergedDomainsLocked(configuration.generation, emptySet(), usableSourceCount = 0)
             }
         }
     }
@@ -178,6 +184,9 @@ class DomainFilter(
         filterList: FilterList,
         conditionalHeaders: Map<String, String>?
     ): DownloadOutcome {
+        // 下载期间配置可能被删除/停用：落盘前在缓存互斥内复核代次，迟到结果不写盘。
+        val generationAtFetch = configuration.generation
+        val saveGuard = { configuration.generation == generationAtFetch }
         val requestBuilder = Request.Builder().url(filterList.url).get()
         conditionalHeaders?.forEach { (name, value) -> requestBuilder.header(name, value) }
 
@@ -192,7 +201,13 @@ class DomainFilter(
 
         response.use {
             if (it.code == HTTP_NOT_MODIFIED) {
-                val cached = cacheManager.loadBlocklist(filterList)
+                // 仅当磁盘二进制确属当前 URL 时才采纳 304；否则按无缓存处理走无条件重试，
+                // 避免把旧 URL 的内容在当前 URL 下“续期”。
+                val cached = if (cacheManager.isCacheForCurrentUrl(filterList)) {
+                    cacheManager.loadBlocklist(filterList)
+                } else {
+                    null
+                }
                 if (cached == null) return DownloadOutcome.NotModifiedWithoutCache
 
                 // markCacheFresh 的写盘失败会向上抛出，本列表不会被算作刷新成功。
@@ -200,7 +215,8 @@ class DomainFilter(
                     filterList,
                     domainCount = cached.size,
                     etag = it.header("ETag"),
-                    lastModified = it.header("Last-Modified")
+                    lastModified = it.header("Last-Modified"),
+                    saveGuard = saveGuard
                 )
                 notifyCacheChanged()
                 AppLog.d(TAG) { "Filter list ${filterList.name} unchanged (304)" }
@@ -212,17 +228,30 @@ class DomainFilter(
                 return DownloadOutcome.Failed
             }
             val body = it.body
+            // captive portal / 错误页常以 200+HTML 出现：整单按失败处理，保留旧缓存走回退，
+            // 绝不把错误页当规则覆盖好缓存并续期。
+            val contentType = body.contentType()
+            if (contentType?.type == "text" && contentType.subtype == "html") {
+                AppLog.w(TAG) { "Blocklist ${filterList.name} rejected: HTML response" }
+                return DownloadOutcome.Failed
+            }
             val domains = mutableSetOf<String>()
             var lineCount = 0L
             var exceededLimit = false
             try {
                 val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
                 val counting = CountingInputStream(body.byteStream(), MAX_DOWNLOAD_BYTES)
+                val fetchJob = currentCoroutineContext()[Job]
                 BufferedReader(InputStreamReader(counting, charset)).use { reader ->
                     while (true) {
                         // 阻塞 read 返回后及时响应整体 deadline/取消；Response.use 会终止后续读取。
                         currentCoroutineContext().ensureActive()
-                        val rawLine = reader.readLineLimited(MAX_LINE_CHARS) ?: break
+                        val rawLine = try {
+                            reader.readLineLimited(MAX_LINE_CHARS) { fetchJob?.ensureActive() }
+                        } catch (_: LineTooLongException) {
+                            // 单行超限只跳过该行（readLineLimited 已排空行尾），不整单拒绝。
+                            continue
+                        } ?: break
                         if (++lineCount > MAX_DOWNLOAD_LINES) {
                             exceededLimit = true
                             break
@@ -232,7 +261,7 @@ class DomainFilter(
                         val domain = parseHostLine(line)
                         if (domain != null) {
                             domains.add(domain)
-                            if (domains.size > MAX_DOWNLOAD_DOMAINS) {
+                            if (domains.size > maxDownloadDomains) {
                                 exceededLimit = true
                                 break
                             }
@@ -251,11 +280,19 @@ class DomainFilter(
                 return DownloadOutcome.Failed
             }
 
+            if (domains.isEmpty()) {
+                // 200 但无可用域名的响应多为错误页/空响应：按失败处理，
+                // 由 obtainDomains 回退旧缓存而不是覆盖并续期。
+                AppLog.w(TAG) { "Blocklist ${filterList.name} rejected: no usable domains" }
+                return DownloadOutcome.Failed
+            }
+
             cacheManager.saveBlocklist(
                 filterList,
                 domains,
                 etag = it.header("ETag"),
-                lastModified = it.header("Last-Modified")
+                lastModified = it.header("Last-Modified"),
+                saveGuard = saveGuard
             )
             notifyCacheChanged()
             AppLog.d(TAG) { "Downloaded ${domains.size} domains for ${filterList.name}" }
@@ -280,7 +317,7 @@ class DomainFilter(
                 }
 
                 val result = operation.result.await()
-                if (operation.generation == configurationGeneration &&
+                if (operation.generation == configuration.generation &&
                     (!forceReload || operation.forceReload)
                 ) {
                     return@withContext result
@@ -291,9 +328,10 @@ class DomainFilter(
 
     /** 调用方必须持有 loadOperationLock，并已完成 activeLoadOperation 发布。 */
     private fun newLoadOperation(forceReload: Boolean): LoadOperation {
+        val snapshot = configuration
         return LoadOperation(
-            generation = configurationGeneration,
-            lists = filterListsToLoad,
+            generation = snapshot.generation,
+            lists = snapshot.lists,
             forceReload = forceReload
         )
     }
@@ -313,6 +351,11 @@ class DomainFilter(
             } catch (e: CancellationException) {
                 failure = e
             } catch (e: Exception) {
+                AppLog.e(TAG, e) { "Unexpected blocklist refresh failure" }
+                failure = e
+            } catch (e: Throwable) {
+                // Error（如合并大集时的 OOM）也必须走下面的复位与 deferred 完成，
+                // 否则 single-flight 会留下一个无人完成的僵尸操作，之后所有调用永久挂起。
                 AppLog.e(TAG, e) { "Unexpected blocklist refresh failure" }
                 failure = e
             }
@@ -342,24 +385,8 @@ class DomainFilter(
 
         val merged = collectAndMerge(operation.lists) { list -> obtainDomains(list, operation.forceReload) }
         val failedIds = merged.failedListIds
-        if (merged.exceededLimit) {
-            // 不发布截断的规则集。同配置保留旧数据；配置已变化则发布空集以移除旧规则。
-            val published = if (publishedGeneration == operation.generation) {
-                false
-            } else {
-                publishMergedDomains(operation.generation, emptySet(), usableSourceCount = 0)
-            }
-            return FilterRefreshResult(
-                hasUsableData = hasUsableDataFor(operation.generation),
-                allListsRefreshed = false,
-                failedListIds = if (published || failedIds.isNotEmpty()) {
-                    failedIds
-                } else {
-                    operation.lists.mapTo(mutableSetOf()) { it.id }
-                }
-            )
-        }
-
+        // 合并超限的源已在 collectAndMerge 中整表排除并计入 failedIds，
+        // 其余源照常发布子集；不再发布空集清空全部过滤。
         val canPreserveCurrentRules = publishedGeneration == operation.generation && _isLoaded.value
         val shouldPublish = merged.usableSourceCount > 0 || !canPreserveCurrentRules
         val published = if (shouldPublish) {
@@ -406,7 +433,15 @@ class DomainFilter(
         lists.forEach { list ->
             launch {
                 semaphore.withPermit {
-                    val result = producer(list)
+                    // 单表生产/读缓存抛错只记为该表失败，不取消整轮（其余表照常合并发布）。
+                    val result = try {
+                        producer(list)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        AppLog.e(TAG, e) { "Failed to obtain blocklist ${list.name}" }
+                        ListDomains(list.id, null, refreshed = false)
+                    }
                     // 发送也纳入许可：最多只有 MAX_PARALLEL_DOWNLOADS 个完整源 Set
                     // 能同时等待消费者，避免大列表在 rendezvous channel 前堆积。
                     results.send(result)
@@ -419,16 +454,19 @@ class DomainFilter(
             if (!result.refreshed || result.domains == null) failedIds += result.listId
             val source = result.domains
             if (source != null) {
-                usableSources++
-                if (!exceededLimit) {
+                // 合并上限按整表判断：整表加入会超限时整表排除（记失败、其余表照常），
+                // 不做命中上限即截断的半成品合并——截断子集的构成取决于完成顺序，不可预测。
+                var additions = 0
+                for (domain in source) {
+                    if (!domain.contains("*") && !merged.contains(domain)) additions++
+                }
+                if (merged.size + additions > maxMergedDomains) {
+                    exceededLimit = true
+                    failedIds += result.listId
+                } else {
+                    usableSources++
                     for (domain in source) {
-                        if (domain.contains("*")) continue
-                        if (merged.size >= MAX_MERGED_DOMAINS && !merged.contains(domain)) {
-                            exceededLimit = true
-                            failedIds += result.listId
-                            break
-                        }
-                        merged += domain
+                        if (!domain.contains("*")) merged += domain
                     }
                 }
             }
@@ -452,7 +490,12 @@ class DomainFilter(
         val downloaded = downloadFilterListDomains(filterList)
         if (downloaded != null) return ListDomains(filterList.id, downloaded, refreshed = true)
 
-        val fallback = if (hasCache) cacheManager.loadBlocklist(filterList) else null
+        // 回退只允许用确属当前 URL 的缓存；URL 已变更时旧二进制是上一来源的规则，不再续用。
+        val fallback = if (hasCache && cacheManager.isCacheForCurrentUrl(filterList)) {
+            cacheManager.loadBlocklist(filterList)
+        } else {
+            null
+        }
         if (fallback != null) {
             AppLog.w(TAG) { "Download failed for ${filterList.name}, using old cache" }
         }
@@ -469,7 +512,7 @@ class DomainFilter(
         merged: Set<String>,
         usableSourceCount: Int
     ): Boolean = synchronized(configurationLock) {
-        if (generation != configurationGeneration) return@synchronized false
+        if (generation != configuration.generation) return@synchronized false
         publishMergedDomainsLocked(generation, merged, usableSourceCount)
         true
     }
@@ -482,7 +525,7 @@ class DomainFilter(
         // build-then-swap：merge 完整结束后才一次性替换，读取方永远看到完整旧集或新集。
         blockedDomains = merged
         _filterListCount.value = merged.size
-        _isLoaded.value = usableSourceCount > 0 || filterListsToLoad.isEmpty()
+        _isLoaded.value = usableSourceCount > 0 || configuration.lists.isEmpty()
         publishedGeneration = generation
         _rulesVersion.value = _rulesVersion.value + 1
         AppLog.d(TAG) { "Blocklist published: ${merged.size} domains from $usableSourceCount lists" }
@@ -492,9 +535,27 @@ class DomainFilter(
         return publishedGeneration == generation && _isLoaded.value
     }
 
+    /** 一次发布对应的规则版本与不可变规则集引用（发布时先换集后递增版本，见 publishMergedDomainsLocked）。 */
+    internal data class RulesSnapshot(
+        val version: Long,
+        val blockedDomains: Set<String>
+    )
+
+    /**
+     * 无锁一致快照：版本在换集之后递增，故读到相同版本两次即保证集合与版本属同一发布；
+     * 跨发布窗口重试一次即可。供 VPN 按查询捕获规则快照，避免热路径同步锁竞争。
+     */
+    internal fun rulesSnapshot(): RulesSnapshot {
+        while (true) {
+            val versionBefore = _rulesVersion.value
+            val domains = blockedDomains
+            if (versionBefore == _rulesVersion.value) return RulesSnapshot(versionBefore, domains)
+        }
+    }
+
     fun isDomainBlocked(domain: String): Boolean = blockedDomains.contains(domain)
 
-    fun hasStaleLists(): Boolean = filterListsToLoad.any { list ->
+    fun hasStaleLists(): Boolean = configuration.lists.any { list ->
         !cacheManager.hasCache(list) || cacheManager.needsUpdate(list)
     }
 
@@ -519,25 +580,43 @@ private suspend fun Call.await(): Response = suspendCancellableCoroutine { conti
     })
 }
 
+/** 单行超过上限：行尾已由 [readLineLimited] 排空，调用方跳过该行并继续读后续行。 */
+internal class LineTooLongException(maxChars: Int) :
+    IOException("Blocklist line exceeds $maxChars characters")
+
 /**
  * 有界行读取：不像 BufferedReader.readLine 那样先给异常单行分配无限内存。
- * 同时正确处理 LF、CRLF 与 CR；超限整表拒绝。
+ * 同时正确处理 LF、CRLF 与 CR。超限行排空到行尾后抛 [LineTooLongException]，
+ * 由调用方跳过该行（单行垃圾不再整单拒绝）；[checkActive] 在每字符前响应取消，
+ * 使整体 deadline 不必等到一行读完（慢速滴灌亦然）。
  */
-internal fun BufferedReader.readLineLimited(maxChars: Int): String? {
+internal fun BufferedReader.readLineLimited(maxChars: Int, checkActive: () -> Unit = {}): String? {
     val line = StringBuilder()
+    var tooLong = false
     while (true) {
+        checkActive()
         val value = read()
-        if (value == -1) return if (line.isEmpty()) null else line.toString()
+        if (value == -1) {
+            if (tooLong) throw LineTooLongException(maxChars)
+            return if (line.isEmpty()) null else line.toString()
+        }
         when (value.toChar()) {
-            '\n' -> return line.toString()
+            '\n' -> {
+                if (tooLong) throw LineTooLongException(maxChars)
+                return line.toString()
+            }
             '\r' -> {
                 mark(1)
                 if (read() != '\n'.code) reset()
+                if (tooLong) throw LineTooLongException(maxChars)
                 return line.toString()
             }
             else -> {
-                if (line.length >= maxChars) throw IOException("Blocklist line exceeds $maxChars characters")
-                line.append(value.toChar())
+                if (line.length >= maxChars) {
+                    tooLong = true
+                } else if (!tooLong) {
+                    line.append(value.toChar())
+                }
             }
         }
     }
@@ -552,7 +631,11 @@ internal fun parseHostLine(rawLine: String): String? {
         val firstToken = line.substring(0, firstWhitespace)
         if (firstToken != "0.0.0.0" && firstToken != "127.0.0.1") {
             val domain = firstToken.lowercase().trimEnd('.')
-            return if (domain.contains(".") && !looksLikeIpLiteral(domain)) domain else null
+            return if (domain.contains(".") && !looksLikeIpLiteral(domain)) {
+                validBlocklistDomain(domain)
+            } else {
+                null
+            }
         }
 
         var domainStart = firstWhitespace + 1
@@ -561,13 +644,21 @@ internal fun parseHostLine(rawLine: String): String? {
         var domainEnd = domainStart
         while (domainEnd < line.length && !line[domainEnd].isWhitespace()) domainEnd++
         val domain = line.substring(domainStart, domainEnd).lowercase().trimEnd('.')
-        return domain.ifEmpty { null }
+        return validBlocklistDomain(domain)
     }
 
     return if (line.contains(".") && !looksLikeIpLiteral(line)) {
-        line.lowercase().trimEnd('.')
+        validBlocklistDomain(line.lowercase().trimEnd('.'))
     } else {
         null
+    }
+}
+
+/** 超过二进制缓存单域名字节上限的 token 按垃圾行跳过，而不是让整表保存失败。 */
+private fun validBlocklistDomain(domain: String): String? {
+    if (domain.isEmpty() || domain.length > BlocklistCacheManager.BIN_MAX_DOMAIN_BYTES) return null
+    return domain.takeIf {
+        it.toByteArray(Charsets.UTF_8).size <= BlocklistCacheManager.BIN_MAX_DOMAIN_BYTES
     }
 }
 

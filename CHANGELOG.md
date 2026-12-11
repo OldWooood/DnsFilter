@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.2.6 — 2026-12-11
 
 - Reworked VPN runs to cancel rather than drain upstream work on stop, isolate executor/server/TUN state per run, recycle cancelled queue packets exactly once, and close TUN resources idempotently across stop/destroy; CNAME verdicts now follow blocklist generations.
 - Made blocklist refresh single-flight and generation-safe, distinguished usable cached data from complete refresh success, serialized atomic cache/metadata persistence, retried partial automatic-update failures, and added per-line/500k-domain memory budgets with bounded two-source downloads.
@@ -12,6 +12,7 @@
 - Improved accessibility: localized DNS operation errors, server names on delete/toggle controls, progress descriptions for downloads and block rate, and non-duplicated navigation labels. Dashboard dates refresh on resume, clock/time-zone changes, and midnight.
 - Build/test maintenance: AGP is 9.5.3 with `compileSdk` 37.1 as required by Compose 1.13; UI test JUnit4 follows the production Compose BOM; removed broad protobuf/OkHttp/Okio R8 rules in favor of dependency consumer rules.
 - Added GitHub Actions for JVM tests, lint, debug APK assembly, and Compose instrumentation-test compilation, plus a three-tab/add-dialog smoke test. Device execution is not claimed by CI.
+- Post-review hardening: merged-domain cap now excludes only the over-limit source instead of publishing an empty blocklist (and deletion always takes effect); restored `elapsedRealtime` (BOOTTIME) cache clock so TTLs account for suspend time; negative-cache lifetime is capped by the smallest answer TTL for NXDOMAIN+CNAME chains; resolved endpoints are pinned to the network generation so a late resolution cannot resurrect an old-network IP; SERVFAIL markers obey cache generations; post-establish startup failures, destroy-during-start races, and start intents arriving while a run is dying are handled without leaving zombie runs; single-flight refresh always resets even on `Error`; HTML/empty download responses no longer overwrite good caches, overlong lines/domains are skipped per line, and per-list cache errors no longer fail the whole refresh; duplicate filter URLs keep the input dialog open.
 
 ## 3.2.5 — 2026-12-09
 

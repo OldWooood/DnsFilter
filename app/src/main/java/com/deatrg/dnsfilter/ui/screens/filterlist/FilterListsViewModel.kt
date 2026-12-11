@@ -84,6 +84,16 @@ class FilterListsViewModel(
             _events.trySend(FilterListUiEvent.InvalidUrl)
             return
         }
+        // 同步查重命中时保留对话框与输入（列表 UI 值即当前已加载配置）；
+        // 仓库层仍做权威去重，竞态下以其 DuplicateUrl 结果为准。
+        val duplicateKey = FilterList.normalizedUrlKey(trimmedUrl)
+        if (filterListsUi.value.any {
+                FilterList.normalizedUrlKey(it.filterList.url) == duplicateKey
+            }
+        ) {
+            _events.trySend(FilterListUiEvent.DuplicateUrl)
+            return
+        }
         onValidUrl()
         launchOperation(FilterListUiEvent.AddFailed) {
             val filterList = FilterList(

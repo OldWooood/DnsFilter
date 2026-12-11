@@ -38,7 +38,7 @@ class FilterListRepositoryImpl(
         if (!added) return FilterListOperationResult.DuplicateUrl
 
         // 新启用列表缺缓存时由统一加载管线下载，不依赖全局 isLoaded。
-        return loadFilterLists().toMutationResult()
+        return loadFilterLists().toMutationResult(list.id)
     }
 
     override suspend fun updateFilterList(list: FilterList): FilterListOperationResult {
@@ -67,7 +67,7 @@ class FilterListRepositoryImpl(
 
         // 每次按最新配置走加载：禁用会移除规则；重新启用且缺缓存会下载；URL 变化
         // 会因 meta.url 不匹配而重新下载且绝不复用旧 URL 的条件请求头。
-        return loadFilterLists().toMutationResult()
+        return loadFilterLists().toMutationResult(list.id)
     }
 
     override suspend fun deleteFilterList(listId: String) {
@@ -99,8 +99,12 @@ class FilterListRepositoryImpl(
     override fun getFilterLastUpdated(filterList: FilterList): Long? =
         domainFilter.getFilterLastUpdated(filterList)
 
-    private fun FilterRefreshResult.toMutationResult(): FilterListOperationResult {
-        return if (allListsRefreshed) {
+    /**
+     * 只把“被改动列表本身”的失败算到本次变更头上：另一张既存表刷新失败、
+     * 或被改动列表被禁用而不在加载集合内时，本次变更本身已成功，不误报。
+     */
+    private fun FilterRefreshResult.toMutationResult(mutatedListId: String): FilterListOperationResult {
+        return if (allListsRefreshed || mutatedListId !in failedListIds) {
             FilterListOperationResult.Success
         } else {
             FilterListOperationResult.SavedWithErrors(this)

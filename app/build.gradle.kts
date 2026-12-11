@@ -48,8 +48,8 @@ android {
         applicationId = "com.deatrg.dnsfilter"
         minSdk = 29
         targetSdk = 37
-        versionCode = 45
-        versionName = "3.2.5"
+        versionCode = 46
+        versionName = "3.2.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

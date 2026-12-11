@@ -19,7 +19,8 @@ class DnsQueryExecutorTest {
 
     @Before
     fun setUp() {
-        executor = DnsQueryExecutor()
+        // 生产默认时钟为 SystemClock.elapsedRealtimeNanos（JVM 桩不可用），单测注入时钟。
+        executor = DnsQueryExecutor(monotonicClock = { System.nanoTime() / 1_000_000L })
     }
 
     @After

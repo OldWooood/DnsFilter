@@ -230,6 +230,19 @@ class DnsResponseCacheTest {
     }
 
     @Test
+    fun lateServfailMarkerFromOldGenerationIsRejectedAfterNetworkChange() {
+        val cache = DnsResponseCache(maxEntries = 4, nowMs = { 0L })
+        val oldGeneration = cache.generation()
+
+        cache.advanceGeneration()
+        cache.putServfail("late failure", 10, oldGeneration)
+
+        assertFalse(cache.isServfailCached("late failure"))
+        cache.putServfail("current failure", 10, cache.generation())
+        assertTrue(cache.isServfailCached("current failure"))
+    }
+
+    @Test
     fun freshServfailMarkersAreAlsoHardBounded() {
         val cache = DnsResponseCache(maxEntries = 1, nowMs = { 0L })
         repeat(3_000) { index -> cache.putServfail("fresh-$index", 60) }

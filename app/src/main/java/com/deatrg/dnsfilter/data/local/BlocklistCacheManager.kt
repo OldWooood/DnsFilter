@@ -151,9 +151,15 @@ class BlocklistCacheManager(
         filterList: FilterList,
         domains: Set<String>,
         etag: String? = null,
-        lastModified: String? = null
+        lastModified: String? = null,
+        saveGuard: (() -> Boolean)? = null
     ) = withContext(ioDispatcher) {
         cacheMutationMutex.withLock {
+            // 配置代次可能在下载期间变化（删除/停用）：守卫在互斥内求值，
+            // 与 clearCache 原子竞争，已删除列表的迟到保存不会复活缓存文件。
+            if (saveGuard != null && !saveGuard()) {
+                throw IOException("Configuration changed while downloading ${filterList.name}")
+            }
             val target = getCacheBinFile(filterList.id)
             val tmp = File(cacheDir, cacheBinTmpFileName(filterList.id))
             try {
@@ -183,13 +189,20 @@ class BlocklistCacheManager(
         return null
     }
 
+    /** 磁盘上的二进制缓存是否确属于当前 URL（元数据 URL 匹配）；无元数据或 URL 已变更时为 false。 */
+    fun isCacheForCurrentUrl(filterList: FilterList): Boolean = getMetaCompat(filterList) != null
+
     suspend fun markCacheFresh(
         filterList: FilterList,
         domainCount: Int,
         etag: String? = null,
-        lastModified: String? = null
+        lastModified: String? = null,
+        saveGuard: (() -> Boolean)? = null
     ) = withContext(ioDispatcher) {
         cacheMutationMutex.withLock {
+            if (saveGuard != null && !saveGuard()) {
+                throw IOException("Configuration changed while refreshing ${filterList.name}")
+            }
             val existing = getMetaCompat(filterList)
             updateMetaLocked(
                 filterList,

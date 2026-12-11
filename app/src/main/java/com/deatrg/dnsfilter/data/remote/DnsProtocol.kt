@@ -414,7 +414,6 @@ internal fun isTruncatedResponse(response: ByteArray): Boolean {
 /** Minimum TTL across answer RRs (excluding OPT/TKEY/TSIG); null when malformed or answerless. */
 internal fun minAnswerTtlSeconds(response: ByteArray): Long? {
     if (response.size < DNS_HEADER_SIZE) return null
-    if ((readUInt16(response, 2) and 0x0F) != 0) return null
     val answerCount = readUInt16(response, 6)
     if (answerCount == 0) return null
     return rewriteDnsTtlsInPlace(response, answerCount, ageSeconds = 0, clampToPolicy = false)
@@ -442,6 +441,20 @@ internal fun extractNegativeTtlSeconds(
     val soaTtl = findFirstSoaTtl(response) ?: return null
     if (soaTtl <= 0) return null
     return soaTtl.coerceIn(1, maxTtlSeconds)
+}
+
+/**
+ * Negative-cache lifetime for storing [response]: the RFC 2308 SOA-derived TTL,
+ * additionally capped by the smallest answer TTL when the negative response
+ * carries answers (an NXDOMAIN behind a CNAME chain). Without the cap the entry
+ * would stay "fresh" long after its CNAME TTL elapsed, serving the chain with
+ * zeroed answer TTLs until the SOA window expires.
+ */
+internal fun boundedNegativeCacheTtlSeconds(response: ByteArray): Long? {
+    val negativeTtl = extractNegativeTtlSeconds(response) ?: return null
+    if (readUInt16(response, 6) == 0) return negativeTtl
+    val answerTtl = minAnswerTtlSeconds(response) ?: return negativeTtl
+    return minOf(negativeTtl, answerTtl).takeIf { it > 0 }
 }
 
 private data class AuthorityPosition(val recordOffset: Int, val answerCount: Int)

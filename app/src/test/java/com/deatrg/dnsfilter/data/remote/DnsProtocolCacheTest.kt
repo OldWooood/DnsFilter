@@ -475,6 +475,21 @@ class DnsProtocolCacheTest {
         assertNull(extractNegativeTtlSeconds(response))
     }
 
+    @Test
+    fun boundedNegativeTtlCapsByShortCnameAnswerTtl() {
+        val response = buildNxDomainWithCname(cnameTtl = 60, soaTtl = 3600, soaMinimum = 3600)
+
+        assertTrue(validateDnsMessageStructure(response))
+        assertEquals(60L, minAnswerTtlSeconds(response))
+        assertEquals(3600L, extractNegativeTtlSeconds(response))
+        // 旧实现会按 3600 缓存整条链；封顶后以 CNAME 的 60 秒为准。
+        assertEquals(60L, boundedNegativeCacheTtlSeconds(response))
+        assertEquals(
+            300L,
+            boundedNegativeCacheTtlSeconds(buildNxDomainResponse(soaTtl = 86_400, soaMinimum = 300))
+        )
+    }
+
     private fun buildQueryPacket(): ByteArray {
         val question = exampleQuestion()
         val request = ByteArray(12 + question.size)
@@ -599,6 +614,59 @@ class DnsProtocolCacheTest {
         writeUInt16(response, offset, target.size)
         offset += 2
         target.copyInto(response, destinationOffset = offset)
+        return response
+    }
+
+    private fun buildNxDomainWithCname(cnameTtl: Long, soaTtl: Long, soaMinimum: Long): ByteArray {
+        val question = exampleQuestion()
+        val target = byteArrayOf(
+            6, 'T'.code.toByte(), 'A'.code.toByte(), 'R'.code.toByte(),
+            'G'.code.toByte(), 'E'.code.toByte(), 'T'.code.toByte(),
+            7, 'e'.code.toByte(), 'x'.code.toByte(), 'a'.code.toByte(),
+            'm'.code.toByte(), 'p'.code.toByte(), 'l'.code.toByte(),
+            'e'.code.toByte(),
+            3, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(), 0
+        )
+        val soaRdata = byteArrayOf(1, 'a'.code.toByte(), 0, 1, 'b'.code.toByte(), 0) +
+            u32(1) + u32(3600) + u32(600) + u32(604800) + u32(soaMinimum)
+        val response = ByteArray(
+            12 + question.size + (2 + 10 + target.size) + (2 + 10 + soaRdata.size)
+        )
+        response[0] = 0x12
+        response[1] = 0x34
+        response[2] = 0x81.toByte()
+        response[3] = 0x83.toByte() // NXDOMAIN
+        writeUInt16(response, 4, 1)
+        writeUInt16(response, 6, 1)
+        writeUInt16(response, 8, 1)
+        writeUInt16(response, 10, 0)
+        question.copyInto(response, destinationOffset = 12)
+
+        var offset = 12 + question.size
+        writeUInt16(response, offset, 0xC00C)
+        offset += 2
+        writeUInt16(response, offset, 5) // CNAME
+        offset += 2
+        writeUInt16(response, offset, 1)
+        offset += 2
+        writeUInt32(response, offset, cnameTtl)
+        offset += 4
+        writeUInt16(response, offset, target.size)
+        offset += 2
+        target.copyInto(response, destinationOffset = offset)
+        offset += target.size
+
+        writeUInt16(response, offset, 0xC00C)
+        offset += 2
+        writeUInt16(response, offset, 6) // SOA
+        offset += 2
+        writeUInt16(response, offset, 1)
+        offset += 2
+        writeUInt32(response, offset, soaTtl)
+        offset += 4
+        writeUInt16(response, offset, soaRdata.size)
+        offset += 2
+        soaRdata.copyInto(response, destinationOffset = offset)
         return response
     }
 
