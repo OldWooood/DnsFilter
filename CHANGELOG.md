@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.2.7 — 2026-12-16
+
+- VPN lifecycle: start/stop intents now carry monotonically increasing serials, so a stop racing with a newer start no longer calls `stopSelf()` and kills the queued start; `onDestroy()` and the post-establish startup setup share a run-lifecycle lock, preventing zombie `vpnState`/foreground notification/network callback state after destruction; failed startup now unregisters its network callback.
+- Rules: rule version and blocked-domain set are published/read as one immutable volatile snapshot instead of separate fields; republishing identical rules no longer advances the rule version; CNAME-cloaking results detected before a rule change are re-evaluated against the current snapshot instead of being downgraded to a normal allowed response.
+- Tests: added regression coverage for republishing identical rules keeping the rules snapshot/version consistent.
+
 ## 3.2.6 — 2026-12-11
 
 - Reworked VPN runs to cancel rather than drain upstream work on stop, isolate executor/server/TUN state per run, recycle cancelled queue packets exactly once, and close TUN resources idempotently across stop/destroy; CNAME verdicts now follow blocklist generations.

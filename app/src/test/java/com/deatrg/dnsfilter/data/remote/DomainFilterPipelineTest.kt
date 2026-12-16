@@ -190,6 +190,23 @@ class DomainFilterPipelineTest {
     }
 
     @Test
+    fun republishingSameRulesKeepsRuleVersionAndSnapshotConsistent() = runBlocking {
+        val list = filterList("/same")
+        seedCache(list, setOf("same.example"))
+        val filter = newFilter()
+        filter.setFilterLists(listOf(list))
+        val versionBefore = filter.rulesVersion.value
+        val snapshotBefore = filter.rulesSnapshot()
+
+        filter.setFilterLists(listOf(list))
+
+        val snapshotAfter = filter.rulesSnapshot()
+        assertEquals(versionBefore, filter.rulesVersion.value)
+        assertEquals(snapshotBefore.version, snapshotAfter.version)
+        assertTrue(snapshotAfter.blockedDomains.contains("same.example"))
+    }
+
+    @Test
     fun concurrentLoadsShareOneInFlightResult() = runBlocking {
         val list = filterList("/slow")
         val entered = CountDownLatch(1)

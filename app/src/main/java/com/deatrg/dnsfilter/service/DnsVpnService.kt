@@ -16,6 +16,7 @@ import com.deatrg.dnsfilter.data.remote.DnsQueryResult
 import com.deatrg.dnsfilter.data.remote.DnsQuestion
 import com.deatrg.dnsfilter.data.remote.DNS_RCODE_SERVFAIL
 import com.deatrg.dnsfilter.data.remote.MutableDnsQuestion
+import com.deatrg.dnsfilter.data.remote.anyCnameTargetMatches
 import com.deatrg.dnsfilter.data.remote.minAnswerTtlSeconds
 import com.deatrg.dnsfilter.data.remote.parseDnsQueryFromPacketInto
 import com.deatrg.dnsfilter.data.remote.patchBlockedNxDomainResponse
@@ -112,9 +113,20 @@ class DnsVpnService : VpnService() {
     @Volatile
     private var destroyed = false
 
-    /** 本轮正在消亡时收到的 START 意图：由实际停止本轮的 stopVpn 在清理后消费。 */
-    @Volatile
-    private var pendingRestart = false
+    // 串行化「是否还有未处理的 START 意图」与 stopSelf 决策，避免旧的 stopVpn
+    // 在更新的 ACTION_START 已进入 onStartCommand 后仍调用无 startId 的 stopSelf()。
+    private val intentLock = Any()
+    private var nextIntentSerial = 0L
+    private var latestStartSerial = 0L
+    private var latestStopSerial = 0L
+    private val pendingStartSerials = mutableSetOf<Long>()
+
+    /** 本轮正在消亡时收到的 START 意图序列号：由实际停止本轮的 stopVpn 在清理后消费。 */
+    private var pendingRestartSerial = -1L
+
+    // 串行化 startVpn 的 establish 后发布段与 onDestroy 的清理段，防止销毁后
+    // 再次写出 vpnState=true / 前台通知 / 网络回调的僵尸状态。
+    private val runLifecycleLock = Any()
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -184,13 +196,30 @@ class DnsVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         AppLog.d(TAG) { "onStartCommand action=${intent?.action}" }
         when (intent?.action) {
-            ACTION_START -> launchLifecycle { startVpn() }
-            ACTION_STOP -> launchLifecycle { stopVpn() }
-            // START_STICKY 重启时 intent 为 null，恢复之前的运行状态
-            // （always-on 模式下系统重启后也会以 null intent 拉起，走同一路径）
-            null -> launchLifecycle { startVpn() }
+            ACTION_START, null -> {
+                // START_STICKY 重启时 intent 为 null，恢复之前的运行状态
+                // （always-on 模式下系统重启后也会以 null intent 拉起，走同一路径）
+                val serial = synchronized(intentLock) {
+                    val next = ++nextIntentSerial
+                    latestStartSerial = next
+                    pendingStartSerials += next
+                    next
+                }
+                launchLifecycle { startVpn(serial) }
+            }
+            ACTION_STOP -> {
+                markStopIntent()
+                launchLifecycle { stopVpn() }
+            }
         }
         return START_STICKY
+    }
+
+    private fun markStopIntent() {
+        synchronized(intentLock) {
+            latestStopSerial = ++nextIntentSerial
+            pendingStartSerials.clear()
+        }
     }
 
     /**
@@ -200,6 +229,7 @@ class DnsVpnService : VpnService() {
      */
     override fun onRevoke() {
         AppLog.d(TAG) { "VPN authorization revoked by system" }
+        markStopIntent()
         launchLifecycle { stopVpn() }
     }
 
@@ -211,15 +241,19 @@ class DnsVpnService : VpnService() {
         }
     }
 
-    private suspend fun startVpn() {
-        if (destroyed) return
+    private suspend fun startVpn(requestSerial: Long) {
+        val proceed = synchronized(intentLock) {
+            pendingStartSerials.remove(requestSerial)
+            !destroyed && requestSerial >= latestStopSerial
+        }
+        if (!proceed) return
         // activeRun 只有在旧 reader、workers、writer 和队列全部清理后才置空。
         val existingRun = activeRun
         if (existingRun != null) {
             // 本轮已在消亡（停止中或 reader 已退出、只剩自停在排队）时收到 START：
             // 直接按“已运行”丢弃会吞掉这次重启意图，记 pending 由自停清理后消费。
             if (!existingRun.state.isRunning || existingRun.loopFinished) {
-                pendingRestart = true
+                pendingRestartSerial = requestSerial
             }
             return
         }
@@ -228,8 +262,8 @@ class DnsVpnService : VpnService() {
         val prefsManager = ServiceLocator.providePreferencesManager()
         // 挂起式读取配置，不阻塞主线程。
         val initialServers = prefsManager.dnsServers.first().filter(::isSupportedDnsServer)
-        // 挂起期间服务可能已被销毁：scope 取消会令 ensureActive 抛错，destroyed 标志兜底。
-        if (destroyed) return
+        // 挂起期间服务可能已被销毁或被更晚的 STOP 意图取代。
+        if (destroyed || synchronized(intentLock) { requestSerial < latestStopSerial }) return
         currentCoroutineContext().ensureActive()
         AppLog.d(TAG) { "Loaded ${initialServers.size} supported DNS servers" }
 
@@ -265,8 +299,12 @@ class DnsVpnService : VpnService() {
             null
         }
         if (vpn == null) {
-            vpnState?.reportStartFailed()
-            stopSelf()
+            if (!destroyed) {
+                if (isLatestStartRequest(requestSerial)) {
+                    vpnState?.reportStartFailed()
+                }
+                stopServiceUnlessPendingStart()
+            }
             return
         }
 
@@ -275,70 +313,99 @@ class DnsVpnService : VpnService() {
         // establish 之后任一失败都走 cleanupFailedRun 收口，绝不留下已建立的 TUN
         // 与自称运行中但无人读包的僵尸轮。
         var run: VpnRun? = null
+        var closeOnly = false
         try {
-            if (destroyed) {
-                try {
-                    vpn.close()
-                } catch (_: Exception) {
-                }
-                return
-            }
             currentCoroutineContext().ensureActive()
-            val executor = createQueryExecutor()
-            val runJob = SupervisorJob(scope.coroutineContext[Job])
-            val newRun = VpnRun(
-                vpnInterface = vpn,
-                executor = executor,
-                initialServers = initialServers,
-                job = runJob,
-                scope = CoroutineScope(scope.coroutineContext + runJob)
-            )
-            run = newRun
-            activeRun = newRun
-            cnameVerdicts.clear()
-            vpnState?.setRunning(true)
-            registerNetworkCallback(newRun)
-            startDnsServerTracking(newRun, prefsManager)
-            startRuleTracking(newRun)
-            startForeground(VpnNotifications.NOTIFICATION_ID, createNotification())
-            newRun.loopJob = newRun.scope.launch { runDnsLoop(newRun) }
-            // Warm connected UDP sockets now so the first real queries skip
-            // the create + protect() cost (P1-1).
-            newRun.scope.launch { executor.prewarm(newRun.servers) }
+            synchronized(runLifecycleLock) {
+                val superseded = synchronized(intentLock) { requestSerial < latestStopSerial }
+                if (destroyed || superseded) {
+                    closeQuietly(vpn)
+                    closeOnly = true
+                } else {
+                    val executor = createQueryExecutor()
+                    val runJob = SupervisorJob(scope.coroutineContext[Job])
+                    val newRun = VpnRun(
+                        vpnInterface = vpn,
+                        executor = executor,
+                        initialServers = initialServers,
+                        job = runJob,
+                        scope = CoroutineScope(scope.coroutineContext + runJob)
+                    )
+                    run = newRun
+                    activeRun = newRun
+                    cnameVerdicts.clear()
+                    vpnState?.setRunning(true)
+                    registerNetworkCallback(newRun)
+                    startDnsServerTracking(newRun, prefsManager)
+                    startRuleTracking(newRun)
+                    startForeground(VpnNotifications.NOTIFICATION_ID, createNotification())
+                    newRun.loopJob = newRun.scope.launch { runDnsLoop(newRun) }
+                    // Warm connected UDP sockets now so the first real queries skip
+                    // the create + protect() cost (P1-1).
+                    newRun.scope.launch { executor.prewarm(newRun.servers) }
+                }
+            }
+            if (closeOnly) return
         } catch (e: CancellationException) {
             cleanupFailedRun(run, vpn)
             throw e
         } catch (e: Exception) {
             AppLog.e(TAG, e) { "Failed to start VPN run" }
             cleanupFailedRun(run, vpn)
-            vpnState?.setRunning(false)
-            vpnState?.reportStartFailed()
-            stopSelf()
+            if (!destroyed) {
+                vpnState?.setRunning(false)
+                if (isLatestStartRequest(requestSerial)) {
+                    vpnState?.reportStartFailed()
+                }
+                stopServiceUnlessPendingStart()
+            }
             return
         }
         AppLog.d(TAG) { "VPN established successfully" }
     }
 
+    private fun isLatestStartRequest(requestSerial: Long): Boolean = synchronized(intentLock) {
+        requestSerial >= latestStopSerial && requestSerial == latestStartSerial
+    }
+
+    private fun closeQuietly(vpn: ParcelFileDescriptor) {
+        try {
+            vpn.close()
+        } catch (_: Exception) {
+        }
+    }
+
     /** establish 后启动失败的收口：关 TUN、停 executor 与本轮 Job、等旧 loop 退场、清 activeRun。 */
     private suspend fun cleanupFailedRun(run: VpnRun?, vpn: ParcelFileDescriptor) {
         if (run == null) {
-            try {
-                vpn.close()
-            } catch (_: Exception) {
-            }
+            closeQuietly(vpn)
             return
         }
-        run.state.requestStop()
-        closeTun(run)
-        run.executor.shutdown()
-        run.job.cancel()
+        synchronized(runLifecycleLock) {
+            run.state.requestStop()
+            closeTun(run)
+            run.executor.shutdown()
+            run.job.cancel()
+            unregisterNetworkCallback()
+        }
         try {
             withContext(NonCancellable) { run.loopJob?.join() }
         } finally {
             run.state.completeStop()
             run.loopFinished = true
-            if (activeRun === run) activeRun = null
+            synchronized(runLifecycleLock) {
+                if (activeRun === run) activeRun = null
+            }
             cnameVerdicts.clear()
+        }
+    }
+
+    private fun stopServiceUnlessPendingStart(): Boolean {
+        synchronized(intentLock) {
+            if (destroyed || pendingStartSerials.isNotEmpty()) return false
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return true
         }
     }
 
@@ -347,40 +414,48 @@ class DnsVpnService : VpnService() {
         if (run == null || (expectedRun != null && run !== expectedRun)) {
             if (expectedRun == null) {
                 cnameVerdicts.clear()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                stopServiceUnlessPendingStart()
             }
             return
         }
 
-        run.state.requestStop()
-        vpnState?.setRunning(false)
-        unregisterNetworkCallback()
-        // 先关闭接口解除 read() 阻塞；executor.shutdown() 再取消本轮 race/refresh，
-        // runJob.cancel() 停止 reader/worker/writer。队列只关闭、排空，不继续查询。
-        closeTun(run)
-        run.executor.shutdown()
-        run.job.cancel()
+        synchronized(runLifecycleLock) {
+            run.state.requestStop()
+            vpnState?.setRunning(false)
+            unregisterNetworkCallback()
+            // 先关闭接口解除 read() 阻塞；executor.shutdown() 再取消本轮 race/refresh，
+            // runJob.cancel() 停止 reader/worker/writer。队列只关闭、排空，不继续查询。
+            closeTun(run)
+            run.executor.shutdown()
+            run.job.cancel()
+        }
         try {
             // 不使用超时后强行 establish：旧流迟到的 close() 可能命中系统复用的 FD。
             // executor 的取消和 TUN close 已解除所有阻塞，必须等旧轮完整退场。
             joinLoopWithWarning(run)
         } finally {
             run.state.completeStop()
-            if (activeRun === run) activeRun = null
+            synchronized(runLifecycleLock) {
+                if (activeRun === run) activeRun = null
+            }
             cnameVerdicts.clear()
         }
         // 消亡窗口内收到的 START 意图在这里消费：仍持有 lifecycleMutex，
         // 直接启动新轮并跳过 stopSelf，避免“最后意图是启动却已停机”。
-        if (pendingRestart) {
-            pendingRestart = false
+        val restartSerial = pendingRestartSerial
+        pendingRestartSerial = -1L
+        if (restartSerial >= 0L &&
+            synchronized(intentLock) { restartSerial >= latestStopSerial }
+        ) {
             AppLog.d(TAG) { "Restarting VPN for delayed start intent" }
-            startVpn()
+            startVpn(restartSerial)
             return
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
-        AppLog.d(TAG) { "VPN stopped" }
+        if (stopServiceUnlessPendingStart()) {
+            AppLog.d(TAG) { "VPN stopped" }
+        } else {
+            AppLog.d(TAG) { "VPN stop deferred for pending start intent" }
+        }
     }
 
     /** 等 loop 退场；超过告警阈值只记录不放弃（放弃等待会让新旧两轮 FD 交叉）。 */
@@ -753,17 +828,25 @@ class DnsVpnService : VpnService() {
     ) {
         val responseBytes = result.responseBytes
         if (result.success && responseBytes != null) {
-            val currentRulesVersion = domainFilter?.rulesVersion?.value ?: 0L
-            if (result.blocked && task.rulesVersion == currentRulesVersion) {
-                // CNAME 链命中 blocklist：回 NXDOMAIN 并记住判决。若规则已换代，
-                // 旧查询不得重新写入 verdict，下面会交付其普通 DNS 应答。
+            val currentRules = domainFilter?.rulesSnapshot()
+            // 规则版本变化（例如刷新恰好发生在查询在途期间）时不能直接放行：
+            // 用当前规则重新校验 CNAME 目标，仍命中则继续拦截但不缓存旧代次 verdict。
+            val stillBlocked = result.blocked && (
+                currentRules == null ||
+                    currentRules.version == task.rulesVersion ||
+                    anyCnameTargetMatches(responseBytes) { target ->
+                        currentRules.blockedDomains.contains(target)
+                    }
+                )
+            if (stillBlocked) {
+                val rulesVersionForVerdict = currentRules?.version ?: task.rulesVersion
                 val verdictTtl = minAnswerTtlSeconds(responseBytes) ?: 3600L
                 cnameVerdicts.remember(
                     domain = task.question.domain,
                     ttlSeconds = verdictTtl,
                     nowMs = SystemClock.elapsedRealtime(),
-                    queryRulesVersion = task.rulesVersion,
-                    currentRulesVersion = currentRulesVersion
+                    queryRulesVersion = rulesVersionForVerdict,
+                    currentRulesVersion = rulesVersionForVerdict
                 )
                 AppLog.d(TAG) { "DNS CNAME-cloak blocked: ${task.question.domain}" }
                 statisticsBuffer?.recordQuery(blocked = true, responseTime = 0, includeInAvg = false)
@@ -863,16 +946,18 @@ class DnsVpnService : VpnService() {
         // 不在主线程 runBlocking/join。close + shutdown + cancel 会唤醒旧流，
         // runDnsLoop 的 NonCancellable 清理段随后负责 join 并回收两条队列。
         destroyed = true
-        val run = activeRun
-        run?.state?.requestStop()
-        activeRun = null
-        cnameVerdicts.clear()
-        vpnState?.setRunning(false)
-        unregisterNetworkCallback()
-        run?.let(::closeTun)
-        run?.executor?.shutdown()
-        run?.job?.cancel()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        synchronized(runLifecycleLock) {
+            val run = activeRun
+            run?.state?.requestStop()
+            activeRun = null
+            cnameVerdicts.clear()
+            vpnState?.setRunning(false)
+            unregisterNetworkCallback()
+            run?.let(::closeTun)
+            run?.executor?.shutdown()
+            run?.job?.cancel()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
         // 禁止已排队的 start/stop 在销毁后再次 establish；每轮清理仍可在
         // NonCancellable 中完成，不依赖 service scope 再启动新协程。
         scope.cancel()

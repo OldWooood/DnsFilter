@@ -67,8 +67,9 @@ class DomainFilter(
 
     private val cacheManager = BlocklistCacheManager(context, ioDispatcher)
 
+    /** 规则版本与规则集作为单个不可变快照发布/读取，避免读到跨发布的错配组合。 */
     @Volatile
-    private var blockedDomains: Set<String> = emptySet()
+    private var currentRules = RulesSnapshot(0L, emptySet())
 
     private val configurationLock = Any()
 
@@ -523,11 +524,15 @@ class DomainFilter(
         usableSourceCount: Int
     ) {
         // build-then-swap：merge 完整结束后才一次性替换，读取方永远看到完整旧集或新集。
-        blockedDomains = merged
+        val previousRules = currentRules
+        if (merged != previousRules.blockedDomains) {
+            val nextVersion = _rulesVersion.value + 1
+            currentRules = RulesSnapshot(nextVersion, merged)
+            _rulesVersion.value = nextVersion
+        }
         _filterListCount.value = merged.size
         _isLoaded.value = usableSourceCount > 0 || configuration.lists.isEmpty()
         publishedGeneration = generation
-        _rulesVersion.value = _rulesVersion.value + 1
         AppLog.d(TAG) { "Blocklist published: ${merged.size} domains from $usableSourceCount lists" }
     }
 
@@ -535,25 +540,16 @@ class DomainFilter(
         return publishedGeneration == generation && _isLoaded.value
     }
 
-    /** 一次发布对应的规则版本与不可变规则集引用（发布时先换集后递增版本，见 publishMergedDomainsLocked）。 */
+    /** 一次发布对应的规则版本与不可变规则集引用（两者作为单个 volatile 值整体替换）。 */
     internal data class RulesSnapshot(
         val version: Long,
         val blockedDomains: Set<String>
     )
 
-    /**
-     * 无锁一致快照：版本在换集之后递增，故读到相同版本两次即保证集合与版本属同一发布；
-     * 跨发布窗口重试一次即可。供 VPN 按查询捕获规则快照，避免热路径同步锁竞争。
-     */
-    internal fun rulesSnapshot(): RulesSnapshot {
-        while (true) {
-            val versionBefore = _rulesVersion.value
-            val domains = blockedDomains
-            if (versionBefore == _rulesVersion.value) return RulesSnapshot(versionBefore, domains)
-        }
-    }
+    /** 无锁一致快照：一次 volatile 读取得到互相匹配的版本号与规则集。 */
+    internal fun rulesSnapshot(): RulesSnapshot = currentRules
 
-    fun isDomainBlocked(domain: String): Boolean = blockedDomains.contains(domain)
+    fun isDomainBlocked(domain: String): Boolean = currentRules.blockedDomains.contains(domain)
 
     fun hasStaleLists(): Boolean = configuration.lists.any { list ->
         !cacheManager.hasCache(list) || cacheManager.needsUpdate(list)
