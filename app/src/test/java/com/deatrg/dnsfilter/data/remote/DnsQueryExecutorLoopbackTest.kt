@@ -25,6 +25,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.UnknownHostException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -126,6 +127,87 @@ class DnsQueryExecutorLoopbackTest {
         assertEquals(1, upstream.udpRequests.get())
         assertEquals(1, upstream.tcpRequests.get())
         assertEquals(1, dnsResponseAnswerCount(result.responseBytes!!))
+    }
+
+    @Test
+    fun concurrentHostnameResolutionsShareOneLookup() = runBlocking {
+        val upstream = server { request, _ -> answer(request) }
+        val resolutionCount = AtomicInteger()
+        val resolutionPool = Executors.newFixedThreadPool(4) { runnable ->
+            Thread(runnable, "test-dns-resolution").apply { isDaemon = true }
+        }
+        val executor = executor(
+            addressResolver = {
+                resolutionCount.incrementAndGet()
+                Thread.sleep(150)
+                InetAddress.getByName("127.0.0.1")
+            },
+            resolutionExecutor = resolutionPool
+        )
+        val dnsServer = listOf(DnsServer("host", "host", "upstream.test:${upstream.port}"))
+        val requests = (1..4).map { index ->
+            val domain = "host$index.example"
+            domain to query(domain, transactionId = 0x1100 + index)
+        }
+        val pending = requests.map { (domain, request) ->
+            async(Dispatchers.Default) {
+                executor.query(domain, dnsServer, request, 0, request.size, timeoutMs = 2_000)
+            }
+        }
+
+        pending.forEach { assertTrue(it.await().success) }
+        assertEquals(1, resolutionCount.get())
+        assertEquals(4, upstream.udpRequests.get())
+    }
+
+    @Test
+    fun failedHostnameResolutionIsRetriedByNextQuery() = runBlocking {
+        val upstream = server { request, _ -> answer(request) }
+        val attempts = AtomicInteger()
+        val executor = executor(addressResolver = {
+            if (attempts.incrementAndGet() == 1) throw UnknownHostException("temporary failure")
+            InetAddress.getByName("127.0.0.1")
+        })
+        val dnsServer = listOf(DnsServer("host", "host", "upstream.test:${upstream.port}"))
+        val firstRequest = query("example.com")
+        val first = executor.query(
+            "example.com", dnsServer, firstRequest, 0, firstRequest.size, timeoutMs = 1_000
+        )
+        assertFalse(first.success)
+
+        val secondRequest = query("second.example", transactionId = 0x2222)
+        val second = executor.query(
+            "second.example", dnsServer, secondRequest, 0, secondRequest.size, timeoutMs = 1_000
+        )
+        assertTrue(second.success)
+        assertEquals(2, attempts.get())
+    }
+
+    @Test
+    fun cachedServeReusesScratchWithoutLeakingPreviousQuestion() = runBlocking {
+        val upstream = server { request, _ -> answer(request) }
+        val executor = executor()
+        val dnsServer = listOf(executor.resolve(upstream))
+        val seed = query("example.com", transactionId = 0x1111)
+        assertTrue(executor.query("example.com", dnsServer, seed, 0, seed.size).success)
+
+        val first = query("ExAmPlE.com", transactionId = 0x2222)
+        val second = query("eXaMpLe.COM", transactionId = 0x3333)
+        val firstBuffer = ByteArray(512).also { first.copyInto(it) }
+        val secondBuffer = ByteArray(512).also { second.copyInto(it) }
+        val firstLength = executor.serveCachedResponseForClient(
+            "example.com:1:1", firstBuffer, 0, first.size,
+            firstBuffer, 0, firstBuffer.size, "example.com", dnsServer, 1
+        )
+        val secondLength = executor.serveCachedResponseForClient(
+            "example.com:1:1", secondBuffer, 0, second.size,
+            secondBuffer, 0, secondBuffer.size, "example.com", dnsServer, 1
+        )
+
+        assertTrue(firstLength > 0 && secondLength > 0)
+        assertArrayEquals(first.copyOfRange(12, first.size), firstBuffer.copyOfRange(12, first.size))
+        assertArrayEquals(second.copyOfRange(12, second.size), secondBuffer.copyOfRange(12, second.size))
+        assertEquals(1, upstream.udpRequests.get())
     }
 
     @Test

@@ -121,6 +121,12 @@ class DomainFilter(
     @Volatile
     private var activeLoadOperation: LoadOperation? = null
 
+    /** 缓存二进制文件名只按列表 id 生成，复用前必须确认它仍属于当前 URL。 */
+    private suspend fun loadCachedBlocklistForCurrentUrl(filterList: FilterList): Set<String>? {
+        if (!cacheManager.isCacheForCurrentUrl(filterList)) return null
+        return cacheManager.loadBlocklist(filterList)
+    }
+
     /** 更新配置并仅从缓存发布；不清空旧集后再加载，避免零拦截窗口。 */
     suspend fun setFilterLists(filterLists: List<FilterList>) = withContext(ioDispatcher) {
         updateFilterListsToLoad(filterLists)
@@ -128,12 +134,38 @@ class DomainFilter(
         val lists = snapshot.lists
         if (lists.isEmpty()) return@withContext
         val merged = collectAndMerge(lists) { list ->
-            ListDomains(list.id, cacheManager.loadBlocklist(list), refreshed = true)
+            ListDomains(list.id, loadCachedBlocklistForCurrentUrl(list), refreshed = true)
         }
         // 配置同步必须发布本次合并结果（超限的源由 collectAndMerge 整表排除），
         // 否则删除/停用后旧规则会残留在内存集中。
         publishMergedDomains(snapshot.generation, merged.domains, merged.usableSourceCount)
     }
+
+    /**
+     * 进程启动兜底：只从磁盘缓存合并并发布规则，不下载、不覆盖并发刷新已经发布的
+     * 新规则。用于 always-on/START_STICKY 且 UI 从未打开、内存规则为空的场景。
+     *
+     * @return true 表示当前配置已有可用规则（从缓存发布或此前已发布）；false 表示
+     * 存在缺失/损坏/URL 不匹配或并发配置变更的列表，调用方应随后执行正常的
+     * [loadFilterLists] 单飞刷新。
+     */
+    suspend fun publishCachedRulesIfUnpublished(filterLists: List<FilterList>): Boolean =
+        withContext(ioDispatcher) {
+            updateFilterListsToLoad(filterLists)
+            val snapshot = configuration
+            if (publishedGeneration == snapshot.generation && _isLoaded.value) return@withContext true
+            val lists = snapshot.lists
+            if (lists.isEmpty()) return@withContext true
+            val merged = collectAndMerge(lists) { list ->
+                ListDomains(list.id, loadCachedBlocklistForCurrentUrl(list), refreshed = true)
+            }
+            synchronized(configurationLock) {
+                if (snapshot.generation != configuration.generation) return@synchronized false
+                if (publishedGeneration == snapshot.generation && _isLoaded.value) return@synchronized true
+                publishMergedDomainsLocked(snapshot.generation, merged.domains, merged.usableSourceCount)
+                merged.failedListIds.isEmpty()
+            }
+        }
 
     /**
      * 只更新随后 loadFilterLists 使用的配置。内容真正变化时推进 generation，

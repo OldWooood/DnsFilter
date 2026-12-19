@@ -207,6 +207,69 @@ class DomainFilterPipelineTest {
     }
 
     @Test
+    fun publishCachedRulesIfUnpublishedRestoresDiskRulesWithoutNetwork() = runBlocking {
+        val list = filterList("/hosts")
+        seedCache(list, setOf("cached.example"))
+        val filter = newFilter()
+
+        assertTrue(filter.publishCachedRulesIfUnpublished(listOf(list)))
+
+        assertTrue(filter.isLoaded.value)
+        assertTrue(filter.isDomainBlocked("cached.example"))
+        assertTrue(httpServer.requests.isEmpty())
+    }
+
+    @Test
+    fun publishCachedRulesReportsCorruptFreshCacheAsNotReady() = runBlocking {
+        val list = filterList("/hosts")
+        seedCache(list, setOf("cached.example"))
+        binaryFile(list).writeBytes(byteArrayOf(1, 2, 3))
+        val filter = newFilter()
+
+        val ready = filter.publishCachedRulesIfUnpublished(listOf(list))
+
+        assertFalse(ready)
+        assertFalse(filter.isLoaded.value)
+        assertFalse(filter.isDomainBlocked("cached.example"))
+        // Metadata is still fresh, so hasStaleLists() alone cannot signal this case;
+        // the return value is what tells the VPN bootstrap to run loadFilterLists().
+        assertFalse(filter.hasStaleLists())
+    }
+
+    @Test
+    fun publishCachedRulesIgnoresCacheFromPreviousUrl() = runBlocking {
+        val original = filterList("/old")
+        val changed = original.copy(url = httpServer.url("/new"))
+        seedCache(original, setOf("old.example"))
+        val filter = newFilter()
+
+        val ready = filter.publishCachedRulesIfUnpublished(listOf(changed))
+
+        assertFalse(ready)
+        assertFalse(filter.isLoaded.value)
+        assertFalse(filter.isDomainBlocked("old.example"))
+    }
+
+    @Test
+    fun publishCachedRulesIfUnpublishedDoesNotOverwritePublishedRules() = runBlocking {
+        val list = filterList("/hosts")
+        httpServer.handler = { exchange, _ -> exchange.respondText("new.example\n") }
+        val filter = newFilter()
+        filter.updateFilterListsToLoad(listOf(list))
+        assertTrue(filter.loadFilterLists().allListsRefreshed)
+        assertTrue(filter.isDomainBlocked("new.example"))
+
+        // Even if the on-disk cache is replaced by an older/stale snapshot, the
+        // cache-only bootstrap must not overwrite rules already published for
+        // this configuration generation.
+        seedCache(list, setOf("stale.example"))
+        assertTrue(filter.publishCachedRulesIfUnpublished(listOf(list)))
+
+        assertTrue(filter.isDomainBlocked("new.example"))
+        assertFalse(filter.isDomainBlocked("stale.example"))
+    }
+
+    @Test
     fun concurrentLoadsShareOneInFlightResult() = runBlocking {
         val list = filterList("/slow")
         val entered = CountDownLatch(1)

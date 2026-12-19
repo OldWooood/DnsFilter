@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.3.1 — 2026-12-19
+
+- DNS resolution speed: background stale/prefetch refreshes now run on an isolated 16-permit IO view with a 32-job cap, so refresh storms cannot starve foreground upstream races; foreground race parallelism scales with `slowWorkerCount × enabled servers` (minimum 128).
+- Workers recheck the fresh L2 cache after waiting in the upstream queue instead of issuing duplicate upstream queries; fresh+stale lookup is a single `getOrStale`.
+- Hostname upstream resolution is single-flight per server address on a bounded per-executor pool that is shut down with the executor; failures and network transitions clear the in-flight entry so the next query retries.
+- Reader fast path reuses a per-thread query snapshot and no longer allocates a capturing CNAME predicate lambda per cached hit; the background-refresh guard map is a bounded O(1)-evicting LRU.
+- Always-on/`START_STICKY` startup without UI now publishes cached on-disk rules before serving DNS, then triggers the normal single-flight refresh when caches are stale, missing, unreadable, URL-mismatched, or rules are not loaded; corrupt fresh caches and changed-URL caches are no longer silently accepted as ready.
+- Tests: added regression coverage for concurrent/failed hostname resolution, reader snapshot reuse, and startup cache bootstrap (including corrupt fresh caches and changed list URLs).
+
 ## 3.2.7 — 2026-12-16
 
 - VPN lifecycle: start/stop intents now carry monotonically increasing serials, so a stop racing with a newer start no longer calls `stopSelf()` and kills the queued start; `onDestroy()` and the post-establish startup setup share a run-lifecycle lock, preventing zombie `vpnState`/foreground notification/network callback state after destruction; failed startup now unregisters its network callback.

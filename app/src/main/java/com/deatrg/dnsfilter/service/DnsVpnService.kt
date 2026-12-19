@@ -9,6 +9,7 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import com.deatrg.dnsfilter.AppLog
 import com.deatrg.dnsfilter.ServiceLocator
+import com.deatrg.dnsfilter.data.local.PreferencesManager
 import com.deatrg.dnsfilter.data.local.StatisticsBuffer
 import com.deatrg.dnsfilter.data.remote.DomainFilter
 import com.deatrg.dnsfilter.data.remote.DnsQueryExecutor
@@ -188,9 +189,15 @@ class DnsVpnService : VpnService() {
         vpnState = ServiceLocator.provideVpnStateHolder()
     }
 
-    private fun createQueryExecutor() = DnsQueryExecutor(
+    private fun createQueryExecutor(initialServers: List<DnsServer>) = DnsQueryExecutor(
         socketProtector = { socket -> protect(socket) },
-        tcpSocketProtector = { socket -> protect(socket) }
+        tcpSocketProtector = { socket -> protect(socket) },
+        // 前台竞速的 leg 数上限是 slowWorkerCount × 启用服务器数；至少覆盖 8 个
+        // 服务器，避免用户多启用几个上游就出现 leg 在 dispatcher 队列里等待。
+        upstreamIoParallelism = maxOf(
+            DnsQueryExecutor.DEFAULT_UPSTREAM_IO_PARALLELISM,
+            slowWorkerCount * maxOf(8, initialServers.size)
+        )
     )
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -322,7 +329,7 @@ class DnsVpnService : VpnService() {
                     closeQuietly(vpn)
                     closeOnly = true
                 } else {
-                    val executor = createQueryExecutor()
+                    val executor = createQueryExecutor(initialServers)
                     val runJob = SupervisorJob(scope.coroutineContext[Job])
                     val newRun = VpnRun(
                         vpnInterface = vpn,
@@ -338,6 +345,7 @@ class DnsVpnService : VpnService() {
                     registerNetworkCallback(newRun)
                     startDnsServerTracking(newRun, prefsManager)
                     startRuleTracking(newRun)
+                    startFilterListBootstrap(newRun, prefsManager)
                     startForeground(VpnNotifications.NOTIFICATION_ID, createNotification())
                     newRun.loopJob = newRun.scope.launch { runDnsLoop(newRun) }
                     // Warm connected UDP sockets now so the first real queries skip
@@ -731,7 +739,7 @@ class DnsVpnService : VpnService() {
             domain = domain,
             servers = serversSnapshot,
             qtype = qtype,
-            cnameBlocklistCheck = { target -> blockedSnapshot.contains(target) }
+            cnameBlockedDomains = blockedSnapshot
         )
         if (servedLength != DnsQueryExecutor.CACHED_SERVE_MISS) {
             statisticsBuffer?.recordQuery(blocked = false, responseTime = 0, includeInAvg = false)
@@ -803,9 +811,9 @@ class DnsVpnService : VpnService() {
             return DnsQueryResult(false, null, 0, "No DNS servers available")
         }
 
-        // Reader 已做过一次 L2 fresh 查询，这里跳过以避免双重查找；stale/
-        // SERVFAIL 标记与 in-flight 合并仍由 executor 处理。CNAME 链检查通过
-        // 回调完成，命中时 executor 直接返回 blocked verdict 且不污染缓存。
+        // Reader 已做过一次 L2 查询；这里不跳过缓存复查，使排队期间已由其他
+        // worker 写入/刷新的 fresh 缓存可以直接命中，避免重复回源；in-flight
+        // 合并仍由 executor 统一处理。
         return run.executor.query(
             domain = task.question.domain,
             servers = task.servers,
@@ -814,7 +822,6 @@ class DnsVpnService : VpnService() {
             queryLength = task.dnsLength,
             qtype = task.question.qtype,
             qclass = task.question.qclass,
-            skipCacheLookup = true,
             cacheKeyHint = task.cacheKeyHint,
             // CNAME 判定用任务发起时的规则快照，而非执行时刻的实时规则集。
             cnameBlocklistCheck = { target -> task.blockedDomainsSnapshot.contains(target) }
@@ -971,9 +978,34 @@ class DnsVpnService : VpnService() {
         }
     }
 
+    /**
+     * Always-on/START_STICKY 进程重建时 UI 可能从未创建，DomainFilter 的内存规则为空。
+     * 这里先从磁盘二进制缓存发布已有规则（不下载、不阻塞 VPN 启动），再在缓存
+     * 缺失/过期时触发既有的 single-flight 刷新，避免启动窗口内完全不过滤，
+     * 也避免并发刷新用旧缓存覆盖已发布的新规则。
+     */
+    private fun startFilterListBootstrap(run: VpnRun, preferencesManager: PreferencesManager) {
+        val filter = domainFilter ?: return
+        run.scope.launch {
+            try {
+                val lists = preferencesManager.filterLists.first()
+                val cachedRulesReady = filter.publishCachedRulesIfUnpublished(lists)
+                // 缺失/损坏/URL 不匹配的缓存只有 loadFilterLists 能修复；不能因为
+                // 元数据看似新鲜（hasStaleLists=false）或已有旧代次加载而跳过。
+                if (!cachedRulesReady || !filter.isLoaded.value || filter.hasStaleLists()) {
+                    ServiceLocator.provideFilterListRepository().loadFilterLists()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLog.e(TAG, e) { "Failed to bootstrap filter lists" }
+            }
+        }
+    }
+
     private fun startDnsServerTracking(
         run: VpnRun,
-        preferencesManager: com.deatrg.dnsfilter.data.local.PreferencesManager
+        preferencesManager: PreferencesManager
     ) {
         run.scope.launch {
             preferencesManager.dnsServers.collect { updatedServers ->
